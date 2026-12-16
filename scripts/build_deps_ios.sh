@@ -42,7 +42,7 @@ cp "$WORK/sdl-build/include-config-release/SDL2/SDL_config.h" "$OUT/include/SDL2
 echo "::endgroup::"
 
 echo "::group::Build FNA3D 23.10 + MojoShader (iOS arm64 static, OpenGL ES 3.0)"
-git clone --quiet --depth 1 --branch 23.10 https://github.com/FNA-XNA/FNA3D.git "$WORK/fna3d"
+git clone --quiet --depth 1 --recurse-submodules --shallow-submodules --branch 23.10 https://github.com/FNA-XNA/FNA3D.git "$WORK/fna3d"
 # Remove hardcoded macOS 10.9 deployment target & disable Vulkan driver on iOS so FNA3D uses GLES3 cleanly.
 python3 - <<'PY' "$WORK/fna3d/CMakeLists.txt"
 import sys
