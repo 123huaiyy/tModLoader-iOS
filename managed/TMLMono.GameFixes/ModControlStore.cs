@@ -145,6 +145,12 @@ public static class ModControlStore
     /// <summary>tModLoader save folder (Documents/Terraria/tModLoader).</summary>
     public static string TmlSaveDir => Path.Combine(SaveRootDir, "tModLoader");
 
+    /// <summary>Writable tModLoader logs directory (Documents/Terraria/tModLoader/Logs).</summary>
+    public static string LogsDir => Path.Combine(TmlSaveDir, "Logs");
+
+    /// <summary>Writable archived logs directory (Documents/Terraria/tModLoader/Logs/Old).</summary>
+    public static string LogArchiveDir => Path.Combine(LogsDir, "Old");
+
     public static string DotnetDir => Path.Combine(DocumentsDir, "dotnet");
 
     /// <summary>tModLoader Mods directory where .tmod and enabled.json live.</summary>
@@ -172,6 +178,8 @@ public static class ModControlStore
         Directory.CreateDirectory(DotnetDir);
         Directory.CreateDirectory(SaveRootDir);
         Directory.CreateDirectory(TmlSaveDir);
+        Directory.CreateDirectory(LogsDir);
+        Directory.CreateDirectory(LogArchiveDir);
         Directory.CreateDirectory(ModsDir);
         Directory.CreateDirectory(WorkshopRootDir);
         Directory.CreateDirectory(CompatCacheDir);

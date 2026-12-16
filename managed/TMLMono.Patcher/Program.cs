@@ -377,6 +377,86 @@ internal static class Program
             Console.WriteLine("  tModLoader.dll: Program.SetSavePath -> Documents/Terraria");
         }
 
+        // 4.5b Logging..cctor -> redirect LogDir from relative "tModLoader-Logs" to Documents/Terraria/tModLoader/Logs
+        {
+            TypeDefinition loggingType = RequireType(mod, "Terraria.ModLoader.Logging");
+            MethodDefinition loggingCctor = RequireMethod(loggingType, ".cctor", 0);
+            MethodReference getLogDir = mod.ImportReference(RequireMethod(hooksType, "GetLogDir", 0));
+            bool patchedLogDir = false;
+            var instrs = loggingCctor.Body.Instructions;
+            for (int i = 0; i + 1 < instrs.Count; i++)
+            {
+                if (instrs[i].OpCode == OpCodes.Ldstr &&
+                    instrs[i].Operand is string s &&
+                    s == "tModLoader-Logs" &&
+                    instrs[i + 1].OpCode == OpCodes.Stsfld &&
+                    instrs[i + 1].Operand is FieldReference fr &&
+                    fr.Name == "LogDir")
+                {
+                    instrs[i].OpCode = OpCodes.Call;
+                    instrs[i].Operand = getLogDir;
+                    patchedLogDir = true;
+                    break;
+                }
+            }
+            if (!patchedLogDir)
+                throw new InvalidOperationException("Failed to locate LogDir = \"tModLoader-Logs\" in Terraria.ModLoader.Logging..cctor");
+            Console.WriteLine("  tModLoader.dll: Logging.LogDir -> Documents/Terraria/tModLoader/Logs");
+        }
+
+        // 4.5c ErrorReporting.FatalExit(string) -> show native iOS fatal alert & log before exit
+        {
+            TypeDefinition errType = RequireType(mod, "Terraria.ModLoader.Engine.ErrorReporting");
+            MethodDefinition fatalExit = errType.Methods.First(m =>
+                m.Name == "FatalExit" && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.String");
+            MethodReference reportFatal = mod.ImportReference(RequireMethod(hooksType, "ReportFatalError", 1));
+            fatalExit.Body.SimplifyMacros();
+            ILProcessor il = fatalExit.Body.GetILProcessor();
+            Instruction? exitCall = fatalExit.Body.Instructions.FirstOrDefault(ins =>
+                ins.OpCode == OpCodes.Call && ins.Operand is MethodReference mr &&
+                mr.DeclaringType.FullName == "System.Environment" && mr.Name == "Exit");
+            Instruction anchor = exitCall?.Previous ?? fatalExit.Body.Instructions[0];
+            il.InsertBefore(anchor, il.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(anchor, il.Create(OpCodes.Call, reportFatal));
+            fatalExit.Body.OptimizeMacros();
+            Console.WriteLine("  tModLoader.dll: ErrorReporting.FatalExit -> native iOS alert + log");
+        }
+
+        // 4.5d TMLContentManager.TryFixFileCasings -> safe no-op for read-only iOS AppBundle
+        {
+            TypeDefinition contentMgrType = RequireType(mod, "Terraria.ModLoader.Engine.TMLContentManager");
+            MethodDefinition tryFixCasings = RequireMethod(contentMgrType, "TryFixFileCasings", 1);
+            MakeVoidNoOp(tryFixCasings);
+            Console.WriteLine("  tModLoader.dll: TMLContentManager.TryFixFileCasings -> no-op");
+        }
+
+        // 4.5e Steam.SetAppId & Steam.PostInit -> safe no-ops (avoid writing steam_appid.txt to bundle CWD or invoking Steamworks)
+        {
+            TypeDefinition steamType = RequireType(mod, "Terraria.ModLoader.Engine.Steam");
+            MethodDefinition? setAppId = steamType.Methods.FirstOrDefault(m => m.Name == "SetAppId" && m.Parameters.Count == 1);
+            if (setAppId != null && setAppId.HasBody)
+                MakeVoidNoOp(setAppId);
+            MethodDefinition? postInit = steamType.Methods.FirstOrDefault(m => m.Name == "PostInit" && m.Parameters.Count == 0);
+            if (postInit != null && postInit.HasBody)
+                MakeVoidNoOp(postInit);
+            Console.WriteLine("  tModLoader.dll: Steam.SetAppId/PostInit -> no-op");
+        }
+
+        // 4.5f Emit native SwiftUI banner progress milestones during cold startup
+        {
+            MethodReference reportProg = mod.ImportReference(RequireMethod(hooksType, "ReportLoadingProgress", 2));
+            MethodDefinition runGame = RequireMethod(progType, "RunGame", 0);
+            PrependLoadingProgress(runGame, reportProg, 0.25f, "正在初始化游戏窗口与图形驱动...");
+
+            TypeDefinition mainTypeForProg = RequireType(mod, "Terraria.Main");
+            MethodDefinition loadContent = RequireMethod(mainTypeForProg, "LoadContent", 0);
+            PrependLoadingProgress(loadContent, reportProg, 0.50f, "正在加载着色器与原版资源...");
+
+            MethodDefinition postLoadInit = RequireMethod(mainTypeForProg, "PostContentLoadInitialize", 0);
+            PrependLoadingProgress(postLoadInit, reportProg, 0.85f, "正在完成模组与世界数据初始化...");
+            Console.WriteLine("  tModLoader.dll: Startup progress hooks injected");
+        }
+
         // 4.6 Program.ForceJITOnMethod -> skip PrepareMethod in Mono Interpreter mode
         MethodDefinition? forceJit = progType.Methods.FirstOrDefault(m => m.Name == "ForceJITOnMethod" && m.Parameters.Count == 1);
         FieldDefinition? thingsLoadedField = progType.Fields.FirstOrDefault(f => f.Name == "ThingsLoaded");
@@ -773,6 +853,17 @@ internal static class Program
         body.Variables.Clear();
         body.InitLocals = false;
         body.GetILProcessor().Emit(OpCodes.Ret);
+    }
+
+    private static void PrependLoadingProgress(MethodDefinition method, MethodReference reportMethod, float progress, string status)
+    {
+        method.Body.SimplifyMacros();
+        ILProcessor il = method.Body.GetILProcessor();
+        Instruction first = method.Body.Instructions[0];
+        il.InsertBefore(first, il.Create(OpCodes.Ldc_R4, progress));
+        il.InsertBefore(first, il.Create(OpCodes.Ldstr, status));
+        il.InsertBefore(first, il.Create(OpCodes.Call, reportMethod));
+        method.Body.OptimizeMacros();
     }
 
     private static TypeDefinition RequireType(ModuleDefinition mod, string fullName)

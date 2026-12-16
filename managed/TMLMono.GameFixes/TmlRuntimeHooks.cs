@@ -30,6 +30,9 @@ public static class TmlRuntimeHooks
     [DllImport("__Internal", EntryPoint = "tml_dlopen")]
     private static extern IntPtr NativeTmlDlopen([MarshalAs(UnmanagedType.LPUTF8Str)] string name, int mode);
 
+    [DllImport("__Internal", EntryPoint = "tml_bridge_report_fatal_error")]
+    private static extern void NativeReportFatalError([MarshalAs(UnmanagedType.LPUTF8Str)] string message);
+
     private static float currentProgress;
     public static bool StartupCompleted { get; private set; }
     public static bool IsJitEnabled
@@ -69,6 +72,12 @@ public static class TmlRuntimeHooks
             || leaf.StartsWith("libFAudio", StringComparison.OrdinalIgnoreCase)
             || leaf.Contains("theorafile", StringComparison.OrdinalIgnoreCase)
             || leaf.Contains("steam_api", StringComparison.OrdinalIgnoreCase)
+            || leaf.Equals("libSystem", StringComparison.OrdinalIgnoreCase)
+            || leaf.StartsWith("libSystem.", StringComparison.OrdinalIgnoreCase)
+            || leaf.Equals("libc", StringComparison.OrdinalIgnoreCase)
+            || leaf.StartsWith("libc.", StringComparison.OrdinalIgnoreCase)
+            || leaf.Equals("dl", StringComparison.OrdinalIgnoreCase)
+            || leaf.StartsWith("libdl", StringComparison.OrdinalIgnoreCase)
             || leaf.Equals("libcoreclr", StringComparison.OrdinalIgnoreCase)
             || leaf.Equals("__Internal", StringComparison.OrdinalIgnoreCase))
         {
@@ -226,6 +235,30 @@ public static class TmlRuntimeHooks
     {
         ModControlStore.EnsureDirectories();
         return ModControlStore.SaveRootDir;
+    }
+
+    public static string GetLogDir()
+    {
+        ModControlStore.EnsureDirectories();
+        return ModControlStore.LogsDir;
+    }
+
+    public static string GetLogArchiveDir()
+    {
+        ModControlStore.EnsureDirectories();
+        return ModControlStore.LogArchiveDir;
+    }
+
+    public static void ReportFatalError(string? message)
+    {
+        string text = string.IsNullOrWhiteSpace(message) ? "Unknown fatal tModLoader error" : message;
+        Console.Error.WriteLine($"[TMLMono.FatalExit] {text}");
+        Console.Error.Flush();
+        Console.Out.Flush();
+        ModControlStore.FlushReport();
+        if (!OperatingSystem.IsIOS())
+            return;
+        try { NativeReportFatalError(text); } catch { }
     }
 
     public static string GetVanillaInstallDir() => ModControlStore.BundleDir;

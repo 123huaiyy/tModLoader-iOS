@@ -67,10 +67,227 @@ extern const size_t tml_theora_syms_count;
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
 static int g_jit_detected = -1;
+#include <setjmp.h>
+#include <signal.h>
+#include <execinfo.h>
+#include <sys/sysctl.h>
+#include <libkern/OSCacheControl.h>
+
+#ifndef P_TRACED
+#define P_TRACED 0x00000800
+#endif
+
+extern void mono_sv_set_jit_arena(void *rx_base, void *rw_base, size_t size);
+extern void mono_set_signal_chaining(int chain_signals);
+
 static char g_jit_status_text[128] = "解释器模式（兼容免越狱/无JIT）";
+static char g_crash_log_path[1024] = {0};
+static int g_crash_logger_installed = 0;
+
+static void crash_write_fd(int fd, const char *s) {
+    if (fd < 0 || !s) return;
+    size_t len = strlen(s);
+    while (len > 0) {
+        ssize_t w = write(fd, s, len);
+        if (w <= 0) break;
+        s += w;
+        len -= (size_t)w;
+    }
+}
+
+static void tml_crash_signal_handler(int sig, siginfo_t *info, void *ucontext) {
+    (void)ucontext;
+    const char *path = g_crash_log_path[0] ? g_crash_log_path : "/tmp/tml-crash.log";
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "\n[tML-iOS FATAL SIGNAL] sig=%d code=%d addr=%p\n",
+                 sig, info ? info->si_code : 0, info ? info->si_addr : NULL);
+        crash_write_fd(fd, buf);
+        void *frames[48];
+        int n = backtrace(frames, 48);
+        if (n > 0) backtrace_symbols_fd(frames, n, fd);
+        fsync(fd);
+        close(fd);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void tml_objc_uncaught_handler(NSException *ex) {
+    const char *path = g_crash_log_path[0] ? g_crash_log_path : "/tmp/tml-crash.log";
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        NSString *msg = [NSString stringWithFormat:@"\n[tML-iOS NSException] %@: %@\n%@\n",
+                         ex.name, ex.reason, ex.callStackSymbols ?: @[]];
+        crash_write_fd(fd, msg.UTF8String);
+        fsync(fd);
+        close(fd);
+    }
+}
+
+static void install_crash_logger(const char *log_path) {
+    if (log_path && log_path[0]) {
+        strlcpy(g_crash_log_path, log_path, sizeof(g_crash_log_path));
+    }
+    if (g_crash_logger_installed) return;
+    g_crash_logger_installed = 1;
+    NSSetUncaughtExceptionHandler(&tml_objc_uncaught_handler);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = tml_crash_signal_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    int sigs[] = { SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE };
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+        sigaction(sigs[i], &sa, NULL);
+    }
+}
+
+static int tml_is_debugger_traced(void) {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
+    struct kinfo_proc info;
+    size_t sz = sizeof(info);
+    memset(&info, 0, sizeof(info));
+    if (sysctl(mib, 4, &info, &sz, NULL, 0) != 0 || sz != sizeof(info)) return 0;
+    return (info.kp_proc.p_flag & P_TRACED) != 0;
+}
+
+static sigjmp_buf g_jit_probe_jmp;
+static void tml_jit_probe_handler(int sig, siginfo_t *info, void *uctx) {
+    (void)sig; (void)info; (void)uctx;
+    siglongjmp(g_jit_probe_jmp, 1);
+}
+
+static int tml_probe_exec_alias(uint8_t *rx_addr, uint8_t *rw_addr) {
+    if (!rx_addr || !rw_addr) return 0;
+    struct sigaction sa, old_segv, old_bus, old_ill;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = tml_jit_probe_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGSEGV, &sa, &old_segv) != 0) return 0;
+    sigaction(SIGBUS, &sa, &old_bus);
+    sigaction(SIGILL, &sa, &old_ill);
+    int ok = 0;
+    if (sigsetjmp(g_jit_probe_jmp, 1) == 0) {
+        const uint32_t code[2] = { 0x52800540u, 0xD65F03C0u }; // mov w0, #42; ret
+        memcpy(rw_addr, code, sizeof(code));
+        sys_icache_invalidate(rw_addr, sizeof(code));
+        sys_icache_invalidate(rx_addr, sizeof(code));
+        int32_t (*fn)(void) = (int32_t (*)(void))rx_addr;
+        ok = (fn() == 42);
+    }
+    sigaction(SIGSEGV, &old_segv, NULL);
+    sigaction(SIGBUS, &old_bus, NULL);
+    sigaction(SIGILL, &old_ill, NULL);
+    return ok;
+}
+
+#if defined(__aarch64__)
+__attribute__((noinline, optnone, naked))
+static void *tml_txm_prepare_region(void *addr, size_t len) {
+    __asm__("mov x16, #1\n"
+            "brk #0xf00d\n"
+            "ret\n");
+}
+__attribute__((noinline, optnone, naked))
+static void tml_txm_detach(void) {
+    __asm__("mov x16, #0\n"
+            "brk #0xf00d\n"
+            "ret\n");
+}
+#endif
+
+static int tml_setup_jit_arena(void) {
+    static int attempted = 0;
+    static int ok = 0;
+    if (attempted) return ok;
+    attempted = 1;
+
+    const size_t sizes[] = { 96u * 1024u * 1024u, 64u * 1024u * 1024u, 48u * 1024u * 1024u };
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        size_t arena_sz = sizes[i];
+        vm_address_t rx_a = 0, rw_a = 0;
+        vm_prot_t cur_p = 0, max_p = 0;
+        kern_return_t kr = vm_allocate(mach_task_self(), &rx_a, (vm_size_t)arena_sz, VM_FLAGS_ANYWHERE);
+        if (kr != KERN_SUCCESS) continue;
+
+        kr = vm_remap(mach_task_self(), &rw_a, (vm_size_t)arena_sz, 0, VM_FLAGS_ANYWHERE,
+                      mach_task_self(), rx_a, FALSE, &cur_p, &max_p, VM_INHERIT_NONE);
+        if (kr == KERN_SUCCESS) kr = vm_protect(mach_task_self(), rw_a, (vm_size_t)arena_sz, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+        if (kr == KERN_SUCCESS) kr = vm_protect(mach_task_self(), rx_a, (vm_size_t)arena_sz, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+        if (kr == KERN_SUCCESS) kr = vm_protect(mach_task_self(), rx_a, (vm_size_t)arena_sz, TRUE, VM_PROT_READ | VM_PROT_EXECUTE);
+        if (kr == KERN_SUCCESS) {
+            if (tml_is_debugger_traced() || tml_probe_exec_alias((uint8_t *)rx_a, (uint8_t *)rw_a)) {
+                mono_sv_set_jit_arena((void *)rx_a, (void *)rw_a, arena_sz);
+                tml_bridge_log_line([[NSString stringWithFormat:@"JIT arena ready (dual-map %zu MB, rx=%p rw=%p)",
+                                      arena_sz >> 20, (void *)rx_a, (void *)rw_a] UTF8String]);
+                ok = 1;
+                return 1;
+            }
+        }
+        if (rw_a) vm_deallocate(mach_task_self(), rw_a, (vm_size_t)arena_sz);
+        if (rx_a) vm_deallocate(mach_task_self(), rx_a, (vm_size_t)arena_sz);
+    }
+
+    // Fallback 1: Legacy RWX mmap probe (older iOS / TrollStore without W^X enforcement)
+    void *rwx = mmap(NULL, 16384, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (rwx != MAP_FAILED) {
+        int probeOk = tml_is_debugger_traced() || tml_probe_exec_alias((uint8_t *)rwx, (uint8_t *)rwx);
+        munmap(rwx, 16384);
+        if (probeOk) {
+            tml_bridge_log_line("JIT ready (legacy RWX mmap)");
+            ok = 1;
+            return 1;
+        }
+    }
+
+#if defined(__aarch64__)
+    // Fallback 2: iOS 18.4+/26+ TXM under active StikDebug debugger (brk #0xf00d)
+    if (@available(iOS 18.4, *)) {
+        if (tml_is_debugger_traced()) {
+            size_t txm_sz = 64u * 1024u * 1024u;
+            void *txm_rx = tml_txm_prepare_region(NULL, txm_sz);
+            if (txm_rx) {
+                vm_address_t rw_a = 0;
+                vm_prot_t cur_p = 0, max_p = 0;
+                kern_return_t kr = vm_remap(mach_task_self(), &rw_a, (vm_size_t)txm_sz, 0, VM_FLAGS_ANYWHERE,
+                                            mach_task_self(), (vm_address_t)txm_rx, FALSE, &cur_p, &max_p, VM_INHERIT_NONE);
+                if (kr == KERN_SUCCESS &&
+                    (mprotect((void *)rw_a, txm_sz, PROT_READ | PROT_WRITE) == 0 ||
+                     vm_protect(mach_task_self(), rw_a, (vm_size_t)txm_sz, FALSE, VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS)) {
+                    if (tml_is_debugger_traced()) tml_txm_detach();
+                    if (tml_probe_exec_alias((uint8_t *)txm_rx, (uint8_t *)rw_a)) {
+                        mono_sv_set_jit_arena(txm_rx, (void *)rw_a, txm_sz);
+                        tml_bridge_log_line([[NSString stringWithFormat:@"JIT arena ready (TXM 64 MB, rx=%p rw=%p)",
+                                              txm_rx, (void *)rw_a] UTF8String]);
+                        ok = 1;
+                        return 1;
+                    }
+                    vm_deallocate(mach_task_self(), rw_a, (vm_size_t)txm_sz);
+                } else if (rw_a) {
+                    vm_deallocate(mach_task_self(), rw_a, (vm_size_t)txm_sz);
+                }
+            }
+        }
+    }
+#endif
+
+    tml_bridge_log_line("CS_DEBUGGED present but executable JIT allocation unavailable; falling back to Interpreter");
+    ok = 0;
+    return 0;
+}
 
 static int tml_detect_jit(const char *dotnet_dir) {
     if (g_jit_detected >= 0) return g_jit_detected;
+
+    const char *disableEnv = getenv("TML_DISABLE_JIT");
+    if ((disableEnv && disableEnv[0] == '1') || (getenv("DISABLE_JIT") && getenv("DISABLE_JIT")[0] == '1')) {
+        g_jit_detected = 0;
+        snprintf(g_jit_status_text, sizeof(g_jit_status_text), "解释器模式（环境变量禁用 JIT）");
+        return 0;
+    }
 
     if (dotnet_dir && dotnet_dir[0]) {
         char flag_path[1024];
@@ -85,13 +302,15 @@ static int tml_detect_jit(const char *dotnet_dir) {
 
     uint32_t flags = 0;
     if (csops(getpid(), TML_CS_OPS_STATUS, &flags, sizeof(flags)) == 0 && (flags & TML_CS_DEBUGGED) != 0) {
-        g_jit_detected = 1;
-        snprintf(g_jit_status_text, sizeof(g_jit_status_text), "ARM64 JIT 已激活（全速运行）");
-    } else {
-        g_jit_detected = 0;
-        snprintf(g_jit_status_text, sizeof(g_jit_status_text), "解释器模式（稳定免 JIT）");
+        if (tml_setup_jit_arena()) {
+            g_jit_detected = 1;
+            snprintf(g_jit_status_text, sizeof(g_jit_status_text), "ARM64 JIT 已激活（全速运行）");
+            return 1;
+        }
     }
-    return g_jit_detected;
+    g_jit_detected = 0;
+    snprintf(g_jit_status_text, sizeof(g_jit_status_text), "解释器模式（稳定免 JIT）");
+    return 0;
 }
 
 // ---- Global Paths, Logging & State ------------------------------------------
@@ -289,7 +508,9 @@ static const TMLNativeSym k_internal_syms[] = {
     { "tml_bridge_get_documents_dir", (void *)&tml_bridge_get_documents_dir },
     { "tml_bridge_get_effective_target_fps", (void *)&tml_bridge_get_effective_target_fps },
     { "tml_bridge_is_jit_enabled", (void *)&tml_bridge_is_jit_enabled },
+    { "tml_bridge_log_line", (void *)&tml_bridge_log_line },
     { "tml_bridge_prompt_text_input", (void *)&tml_bridge_prompt_text_input },
+    { "tml_bridge_report_fatal_error", (void *)&tml_bridge_report_fatal_error },
     { "tml_bridge_trim_memory", (void *)&tml_bridge_trim_memory },
     { "tml_dlopen", (void *)&tml_dlopen },
     { "tml_overlay_notify_game_loop_started", (void *)&tml_overlay_notify_game_loop_started },
@@ -347,7 +568,10 @@ static void *tml_pinvoke_override(const char *library_name, const char *entrypoi
         return sym ?: dlsym(RTLD_DEFAULT, entrypoint_name);
     }
 
-    if (strncmp(lib, "System.", 7) == 0 || strncmp(lib, "libSystem.", 10) == 0) {
+    if (strncmp(lib, "System.", 7) == 0 ||
+        strcmp(lib, "libSystem") == 0 || strncmp(lib, "libSystem.", 10) == 0 ||
+        strcmp(lib, "libc") == 0 || strncmp(lib, "libc.", 5) == 0 ||
+        strcmp(lib, "dl") == 0 || strcmp(lib, "libdl") == 0 || strncmp(lib, "libdl.", 6) == 0) {
         void *sym = lookup_sym_table(tml_bcl_syms, tml_bcl_syms_count, entrypoint_name);
         return sym ?: dlsym(RTLD_DEFAULT, entrypoint_name);
     }
@@ -398,30 +622,132 @@ static void tml_mono_log_cb(const char *log_domain, const char *log_level, const
     }
 }
 
-static void show_fatal_alert_and_idle(NSString *message) {
-    tml_bridge_log_line(message.UTF8String ?: "Fatal startup error");
-    tml_overlay_set_loading_status("启动失败，请检查日志文件 tModLoader-iOS.log");
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIWindow *win = nil;
-        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
-            if ([s isKindOfClass:[UIWindowScene class]]) {
-                win = ((UIWindowScene *)s).windows.firstObject;
-                if (win) break;
+@interface TMLBootViewController : UIViewController
+@end
+@implementation TMLBootViewController
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    return UIInterfaceOrientationMaskLandscape;
+}
+- (UIInterfaceOrientation)preferredInterfaceOrientationForPresentation {
+    return UIInterfaceOrientationLandscapeRight;
+}
+- (BOOL)prefersStatusBarHidden {
+    return YES;
+}
+@end
+
+static UIWindow *g_boot_window = nil;
+
+static UIWindow *find_active_window(void) {
+    UIWindow *fallback = nil;
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)s;
+        for (UIWindow *w in ws.windows) {
+            if (!w.hidden) {
+                if (w != g_boot_window) return w;
+                fallback = w;
             }
         }
+    }
+    return fallback ?: g_boot_window;
+}
+
+static UIWindow *ensure_boot_window(void) {
+    UIWindow *existing = find_active_window();
+    if (existing) {
+        [existing makeKeyAndVisible];
+        return existing;
+    }
+
+    UIWindowScene *targetScene = nil;
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if ([s isKindOfClass:[UIWindowScene class]]) {
+            targetScene = (UIWindowScene *)s;
+            if (s.activationState == UISceneActivationStateForegroundActive) break;
+        }
+    }
+    UIWindow *win = targetScene
+        ? [[UIWindow alloc] initWithWindowScene:targetScene]
+        : [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    if (targetScene) {
+        win.frame = targetScene.coordinateSpace.bounds;
+    }
+    TMLBootViewController *vc = [[TMLBootViewController alloc] init];
+    vc.view.backgroundColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.10 alpha:1.0];
+    win.rootViewController = vc;
+    win.windowLevel = UIWindowLevelNormal;
+    [win makeKeyAndVisible];
+    g_boot_window = win;
+    tml_overlay_attach_to_window((__bridge void *)win);
+    return win;
+}
+
+void tml_bridge_dismiss_boot_window(void) {
+    void (^cleanup)(void) = ^{
+        if (g_boot_window) {
+            g_boot_window.hidden = YES;
+            g_boot_window.rootViewController = nil;
+            g_boot_window = nil;
+        }
+    };
+    if ([NSThread isMainThread]) cleanup();
+    else dispatch_async(dispatch_get_main_queue(), cleanup);
+}
+
+static void show_fatal_alert_and_idle(NSString *message) {
+    NSString *fullMsg = message.length > 0 ? message : @"Unknown fatal startup error";
+    tml_bridge_log_line(fullMsg.UTF8String);
+    tml_overlay_set_loading_status("启动失败，请查看弹窗或 tModLoader-iOS.log");
+
+    NSString *displayMsg = fullMsg.length > 1400
+        ? [[fullMsg substringToIndex:1400] stringByAppendingString:@"\n...\n(完整日志见 Documents/tModLoader-iOS.log)"]
+        : fullMsg;
+
+    void (^presentBlock)(void) = ^{
+        UIWindow *win = ensure_boot_window();
+        if (!win.rootViewController) {
+            TMLBootViewController *vc = [[TMLBootViewController alloc] init];
+            vc.view.backgroundColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.10 alpha:1.0];
+            win.rootViewController = vc;
+        }
+        [win makeKeyAndVisible];
         UIViewController *vc = win.rootViewController;
         while (vc.presentedViewController) vc = vc.presentedViewController;
-        if (vc) {
-            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"tModLoader iOS 启动错误"
-                                                                       message:message
-                                                                preferredStyle:UIAlertControllerStyleAlert];
-            [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:nil]];
-            [vc presentViewController:alert animated:YES completion:nil];
-        }
-    });
-    while (1) {
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, false);
+        if (!vc) return;
+
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"tModLoader iOS 启动失败"
+                                                                   message:displayMsg
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"复制错误信息" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+            (void)action;
+            [UIPasteboard generalPasteboard].string = fullMsg;
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"查看日志 / 模组管理" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+            (void)action;
+            tml_overlay_open_mod_manager();
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
+        [vc presentViewController:alert animated:YES completion:nil];
+    };
+
+    if ([NSThread isMainThread]) {
+        presentBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), presentBlock);
     }
+    while (1) {
+        if ([NSThread isMainThread]) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, false);
+        } else {
+            usleep(200000);
+        }
+    }
+}
+
+void tml_bridge_report_fatal_error(const char *msg) {
+    NSString *ns = (msg && msg[0]) ? [NSString stringWithUTF8String:msg] : @"Fatal error in tModLoader";
+    show_fatal_alert_and_idle(ns ?: @"Fatal error in tModLoader");
 }
 
 // ---- SDL_UIKitRunApp Entrypoint ---------------------------------------------
@@ -437,18 +763,34 @@ static int tml_sdl_main(int argc, char *argv[]) {
         setvbuf(stdout, NULL, _IOLBF, 0);
         setvbuf(stderr, NULL, _IONBF, 0);
 
+        install_crash_logger(g_log_path);
+
         setenv("TML_DOCS_DIR", g_docs_dir, 1);
         setenv("HOME", g_docs_dir, 1);
         setenv("FNA3D_OPENGL_FORCE_ES3", "1", 1);
         setenv("SDL_OPENGL_ES_DRIVER", "1", 1);
         setenv("FNA_WORKAROUND_WINDOW_RESIZABLE", "1", 1);
 
+        // Configure SDL UIKit hints before any early SDL_VideoInit call (e.g. AttemptSupportHighDPI)
+        SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+        SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");
+        SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+        SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+        SDL_SetHint(SDL_HINT_ACCELEROMETER_AS_JOYSTICK, "0");
+        SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "1");
+
+        // Show native boot window + SwiftUI overlay immediately so startup is never a black screen
+        ensure_boot_window();
+        tml_overlay_set_loading_progress_i(30, "正在初始化 Mono 运行时...");
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+
         chdir(g_bundle_dir);
 
         int jitEnabled = tml_detect_jit(g_dotnet_dir);
         {
             char msg[256];
-            snprintf(msg, sizeof(msg), "Booting tModLoader-iOS (bundle=%s, docs=%s, jit=%d)", g_bundle_dir, g_docs_dir, jitEnabled);
+            snprintf(msg, sizeof(msg), "Booting tModLoader-iOS (bundle=%s, docs=%s, jit=%d, status=%s)",
+                     g_bundle_dir, g_docs_dir, jitEnabled, g_jit_status_text);
             tml_bridge_log_line(msg);
         }
 
@@ -497,14 +839,15 @@ static int tml_sdl_main(int argc, char *argv[]) {
             keys[propCount] = "ICU_DAT_FILE_PATH";        vals[propCount++] = icuPath.UTF8String;
         }
 
+        mono_set_signal_chaining(1);
+
         if (!jitEnabled) {
             setenv("MONO_ENV_OPTIONS", "--interpreter", 1);
             setenv("MONO_INTERPRETER_OPTIONS", "-inline", 1);
             mono_aot_register_module((void **)mono_aot_module_System_Private_CoreLib_info);
             mono_jit_set_aot_mode(MONO_AOT_MODE_INTERP);
         } else {
-            mono_aot_register_module((void **)mono_aot_module_System_Private_CoreLib_info);
-            mono_jit_set_aot_mode(MONO_AOT_MODE_NORMAL);
+            mono_jit_set_aot_mode(MONO_AOT_MODE_NONE);
         }
 
         int initRc = monovm_initialize(propCount, keys, vals);
@@ -526,6 +869,9 @@ static int tml_sdl_main(int argc, char *argv[]) {
 
         // Start the GC finalizer thread only after monovm_create_delegate lazily initialized Mono.
         mono_gc_init_finalizer_thread();
+
+        tml_overlay_set_loading_progress_i(80, "正在加载 TMLMono.Bootstrap 与游戏引擎...");
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false);
 
         tml_bridge_log_line("Calling TMLMono.Bootstrap.EntryPoint.Run()...");
         int exitCode = runFn();

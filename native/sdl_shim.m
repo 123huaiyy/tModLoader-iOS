@@ -979,6 +979,8 @@ static int tml_SDL_GL_SetAttribute(SDL_GLattr attr, int value) {
     }
 }
 
+extern void tml_bridge_dismiss_boot_window(void);
+
 static SDL_Window *tml_SDL_CreateWindow(const char *title, int x, int y, int w, int h, Uint32 flags) {
     (void)x; (void)y; (void)w; (void)h; (void)flags;
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
@@ -994,8 +996,10 @@ static SDL_Window *tml_SDL_CreateWindow(const char *title, int x, int y, int w, 
     if (win) {
         UIWindow *uiWin = tml_get_uikit_window(win);
         if (uiWin) {
+            [uiWin makeKeyAndVisible];
             tml_request_landscape(uiWin, 250);
             tml_overlay_attach_to_window((__bridge void *)uiWin);
+            tml_bridge_dismiss_boot_window();
         }
         tml_sync_window_and_drawable(win, 0);
         tml_log("SDL_CreateWindow -> %p (%dx%d)", (void *)win, g_drawable_w, g_drawable_h);

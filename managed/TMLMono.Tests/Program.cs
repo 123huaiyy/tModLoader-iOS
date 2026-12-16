@@ -24,6 +24,7 @@ internal static class Program
         Console.WriteLine("[TMLMono.Tests] Running TMLMono self-tests...");
         TestCrashSentinel();
         TestModCompatRewriter();
+        TestLoggingPathsAndHooks();
 
         if (args.Contains("--with-mono-detour"))
         {
@@ -103,6 +104,29 @@ internal static class Program
 
         Directory.Delete(tmp, true);
         Console.WriteLine("  [PASS] ModCompatRewriter (P/Invoke + 0Harmony + DotNetZip + cache path)");
+    }
+
+    private static void TestLoggingPathsAndHooks()
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), "tmlmono-logs-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tmp);
+        Environment.SetEnvironmentVariable("TML_DOCS_DIR", tmp);
+
+        string saveRoot = TmlRuntimeHooks.GetSaveRootDir();
+        string logDir = TmlRuntimeHooks.GetLogDir();
+        string archiveDir = TmlRuntimeHooks.GetLogArchiveDir();
+
+        if (!logDir.Replace('\\', '/').EndsWith("/Terraria/tModLoader/Logs", StringComparison.Ordinal))
+            throw new InvalidOperationException($"Unexpected logDir: {logDir}");
+        if (!archiveDir.Replace('\\', '/').EndsWith("/Terraria/tModLoader/Logs/Old", StringComparison.Ordinal))
+            throw new InvalidOperationException($"Unexpected archiveDir: {archiveDir}");
+        if (!Directory.Exists(saveRoot) || !Directory.Exists(logDir) || !Directory.Exists(archiveDir))
+            throw new InvalidOperationException("Log/Archive directories were not created");
+
+        TmlRuntimeHooks.ReportFatalError("smoke fatal hook check");
+
+        Directory.Delete(tmp, true);
+        Console.WriteLine("  [PASS] Logging/Archive paths + ReportFatalError hook");
     }
 
     private static void TestMonoModInterpDetour()

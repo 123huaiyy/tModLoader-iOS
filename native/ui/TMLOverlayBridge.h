@@ -45,6 +45,8 @@ void tml_bridge_set_steam_identity(uint64_t steam_id, const char *account_name_u
 uint64_t tml_bridge_get_steam_id(void);
 void tml_bridge_log_line(const char *msg);
 const char *tml_bridge_get_log_path(void);
+void tml_bridge_report_fatal_error(const char *msg);
+void tml_bridge_dismiss_boot_window(void);
 
 // Desktop stub native helpers (exported by native/bridge.m).
 void tmlmono_open_url(const char *url_utf8);

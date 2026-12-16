@@ -80,6 +80,7 @@ public static class EntryPoint
                 ? new object?[] { launchArgs, false }
                 : new object?[] { launchArgs };
 
+            TmlRuntimeHooks.ReportLoadingProgress(0.15f, "正在启动游戏主程序...");
             main.Invoke(null, invokeArgs);
             return 0;
         }

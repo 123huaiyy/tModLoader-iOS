@@ -363,11 +363,23 @@ final class TMLOverlayHost {
         return false
     }
 
+    private func configureEaglMultitouch(in view: UIView?) {
+        guard let view else { return }
+        if view.layer is CAEAGLLayer {
+            view.isMultipleTouchEnabled = true
+            view.isExclusiveTouch = false
+        }
+        for sub in view.subviews {
+            configureEaglMultitouch(in: sub)
+        }
+    }
+
     func ensureOverlayOnTop(in window: UIWindow?) {
         let doRaise = {
             let targetWin = window ?? self.hostWindow
             guard let win = targetWin, let container = self.overlayContainer else { return }
             self.hostWindow = win
+            self.configureEaglMultitouch(in: win.rootViewController?.view ?? win)
             if container.superview !== win {
                 container.removeFromSuperview()
                 win.addSubview(container)
@@ -377,8 +389,11 @@ final class TMLOverlayHost {
                 self.hostingController?.view.frame = container.bounds
             }
             container.isHidden = TMLOverlayState.shared.isModManagerPresented
+            container.alpha = 1.0
             container.layer.zPosition = 10000
-            win.bringSubviewToFront(container)
+            if win.subviews.last !== container {
+                win.bringSubviewToFront(container)
+            }
         }
         if Thread.isMainThread { doRaise() } else { DispatchQueue.main.async(execute: doRaise) }
     }
@@ -389,9 +404,10 @@ final class TMLOverlayHost {
                 if existing.superview !== window { window.addSubview(existing) }
                 existing.frame = window.bounds
                 self.hostingController?.view.frame = existing.bounds
-                existing.isHidden = false
+                existing.isHidden = TMLOverlayState.shared.isModManagerPresented
                 existing.layer.zPosition = 10000
                 window.bringSubviewToFront(existing)
+                self.configureEaglMultitouch(in: window.rootViewController?.view ?? window)
                 return
             }
             self.hostWindow = window
@@ -419,12 +435,17 @@ final class TMLOverlayHost {
 
             self.overlayContainer = container
             self.hostingController = hc
+            self.configureEaglMultitouch(in: window.rootViewController?.view ?? window)
         }
         if Thread.isMainThread {
             doAttach()
             DispatchQueue.main.async { self.ensureOverlayOnTop(in: window) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.ensureOverlayOnTop(in: window) }
         } else {
-            DispatchQueue.main.async(execute: doAttach)
+            DispatchQueue.main.async {
+                doAttach()
+                self.ensureOverlayOnTop(in: window)
+            }
         }
     }
 
