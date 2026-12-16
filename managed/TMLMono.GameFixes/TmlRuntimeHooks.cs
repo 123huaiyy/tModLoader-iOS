@@ -251,7 +251,36 @@ public static class TmlRuntimeHooks
     }
 
     public static void SetEntryAssembly(Assembly? assembly)
-        => entryAssembly = assembly;
+    {
+        entryAssembly = assembly;
+        if (assembly == null)
+            return;
+
+        // Also override CoreLib's Assembly.GetEntryAssembly() globally so unpatched libs
+        // (e.g. log4net, System.Configuration, third-party .tmod mods) never see null under monovm_create_delegate.
+        try
+        {
+            MethodInfo? setEntry = typeof(Assembly).GetMethod(
+                "SetEntryAssembly",
+                BindingFlags.Static | BindingFlags.NonPublic,
+                null,
+                new[] { typeof(Assembly) },
+                null);
+            if (setEntry != null)
+            {
+                setEntry.Invoke(null, new object?[] { assembly });
+            }
+            else
+            {
+                FieldInfo? field = typeof(Assembly).GetField("s_overriddenEntryAssembly", BindingFlags.Static | BindingFlags.NonPublic);
+                field?.SetValue(null, assembly);
+            }
+        }
+        catch
+        {
+            // Fallback already stored in entryAssembly for TMLMono-redirected call sites.
+        }
+    }
 
     public static Assembly GetEntryAssembly()
         => entryAssembly ?? Assembly.GetEntryAssembly() ?? Assembly.GetExecutingAssembly();
