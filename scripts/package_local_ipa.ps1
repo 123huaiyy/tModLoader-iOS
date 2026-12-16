@@ -147,6 +147,9 @@ try {
     Write-Warning "Icon extraction skipped: $($_.Exception.Message)"
 }
 
+$CodeSigDir = Join-Path $AppDir "_CodeSignature"
+if (Test-Path $CodeSigDir) { Remove-Item -Recurse -Force $CodeSigDir }
+
 Write-Host "[6/6] Packing final IPA with Unix 0100755 executable permissions..."
 New-Item -ItemType Directory -Force (Split-Path $OutIpa) | Out-Null
 if (Test-Path $OutIpa) { Remove-Item -Force $OutIpa }
