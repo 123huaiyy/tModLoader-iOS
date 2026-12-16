@@ -22,17 +22,19 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_main.h>
 
-#include <mono/utils/mono-publib.h>
-#include <mono/utils/mono-logger.h>
+#include <mono/jit/jit.h>
 #include <mono/metadata/assembly.h>
 #include <mono/metadata/appdomain.h>
 #include <mono/metadata/mono-debug.h>
 #include <mono/metadata/mono-gc.h>
-#include <mono/metadata/exception.h>
 #include <mono/metadata/object.h>
-#include <mono/jit/jit.h>
-#include <mono/jit/mono-private-unstable.h>
-#include <mono/mini/monovm.h>
+#include <mono/utils/mono-logger.h>
+#include <mono/utils/mono-publib.h>
+
+extern int monovm_initialize(int propertyCount, const char **propertyKeys, const char **propertyValues);
+extern int monovm_create_delegate(const char *assemblyName, const char *typeName, const char *methodName, void **delegate);
+extern void *mono_aot_module_System_Private_CoreLib_info;
+extern int mono_interp_redirect_method(void *from, void *to);
 
 #include "sdl_shim.h"
 #include "ui/TMLOverlayBridge.h"
@@ -57,10 +59,6 @@ extern const size_t tml_faudio_syms_count;
 
 extern const TMLNativeSym tml_theora_syms[];
 extern const size_t tml_theora_syms_count;
-
-// StS2Mono patched Mono interpreter method redirector + System.Private.CoreLib AOT module info
-MONO_API int mono_interp_redirect_method(MonoMethod *from, MonoMethod *to);
-extern void *mono_aot_module_System_Private_CoreLib_info;
 
 // ---- Apple Code-Signing JIT Detection (csops) -------------------------------
 
@@ -357,35 +355,7 @@ static void *tml_pinvoke_override(const char *library_name, const char *entrypoi
     return NULL;
 }
 
-// ---- Mono AOT / Assembly Preload Helpers ------------------------------------
-
-static unsigned char *tml_load_aot_data(MonoAssembly *assembly, int size, void *user_data, void **out_handle) {
-    (void)user_data;
-    *out_handle = NULL;
-    MonoAssemblyName *aname = mono_assembly_get_name(assembly);
-    const char *name = mono_assembly_name_get_name(aname);
-    if (!name) return NULL;
-
-    char path[1024];
-    snprintf(path, sizeof(path), "%s/dotnet/%s.aotdata", g_bundle_dir, name);
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        snprintf(path, sizeof(path), "%s/%s.aotdata", g_bundle_dir, name);
-        fd = open(path, O_RDONLY);
-    }
-    if (fd < 0) return NULL;
-
-    void *ptr = mmap(NULL, (size_t)size, PROT_READ, MAP_FILE | MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (ptr == MAP_FAILED) return NULL;
-    *out_handle = ptr;
-    return (unsigned char *)ptr;
-}
-
-static void tml_free_aot_data(MonoAssembly *assembly, int size, void *user_data, void *handle) {
-    (void)assembly; (void)user_data;
-    if (handle) munmap(handle, (size_t)size);
-}
+// ---- Assembly TPA Collection & Logging Helpers ----------------------------
 
 static void collect_dlls_recursive(NSString *dir, NSMutableDictionary<NSString *, NSString *> *byName, NSMutableArray<NSString *> *paths) {
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -426,14 +396,6 @@ static void tml_mono_log_cb(const char *log_domain, const char *log_level, const
     } else if (log_domain && strcmp(log_domain, "MonoMod") == 0 && message) {
         tml_bridge_log_line(message);
     }
-}
-
-static void tml_unhandled_exc_cb(MonoObject *exc, void *user_data) {
-    (void)user_data;
-    MonoString *s = mono_object_to_string(exc, NULL);
-    char *utf8 = s ? mono_string_to_utf8(s) : NULL;
-    tml_bridge_log_line(utf8 ?: "Unhandled managed exception");
-    if (utf8) mono_free(utf8);
 }
 
 static void show_fatal_alert_and_idle(NSString *message) {
@@ -537,10 +499,13 @@ static int tml_sdl_main(int argc, char *argv[]) {
 
         if (!jitEnabled) {
             setenv("MONO_ENV_OPTIONS", "--interpreter", 1);
+            setenv("MONO_INTERPRETER_OPTIONS", "-inline", 1);
+            mono_aot_register_module((void **)mono_aot_module_System_Private_CoreLib_info);
+            mono_jit_set_aot_mode(MONO_AOT_MODE_INTERP);
+        } else {
+            mono_aot_register_module((void **)mono_aot_module_System_Private_CoreLib_info);
+            mono_jit_set_aot_mode(MONO_AOT_MODE_NORMAL);
         }
-
-        mono_aot_register_module((void **)mono_aot_module_System_Private_CoreLib_info);
-        mono_jit_set_aot_mode(jitEnabled ? MONO_AOT_MODE_NORMAL : MONO_AOT_MODE_INTERP);
 
         int initRc = monovm_initialize(propCount, keys, vals);
         if (initRc != 0) {
@@ -549,23 +514,7 @@ static int tml_sdl_main(int argc, char *argv[]) {
         }
 
         mono_debug_init(MONO_DEBUG_FORMAT_MONO);
-        mono_install_load_aot_data_hook(tml_load_aot_data, tml_free_aot_data, NULL);
-        mono_install_unhandled_exception_hook(tml_unhandled_exc_cb, NULL);
         mono_trace_set_log_handler(tml_mono_log_cb, NULL);
-        mono_set_signal_chaining(TRUE);
-        mono_set_crash_chaining(TRUE);
-
-        if (!jitEnabled) {
-            const char *jitArgs[] = { "--interpreter" };
-            mono_jit_parse_options(1, (char **)jitArgs);
-        }
-
-        MonoDomain *domain = mono_jit_init_version("tModLoader.iOS", "mobile");
-        if (!domain) {
-            show_fatal_alert_and_idle(@"mono_jit_init_version 返回 NULL");
-            return 1;
-        }
-        mono_gc_init_finalizer_thread();
 
         typedef int (*EntryPointRunFn)(void);
         EntryPointRunFn runFn = NULL;
@@ -574,6 +523,9 @@ static int tml_sdl_main(int argc, char *argv[]) {
             show_fatal_alert_and_idle([NSString stringWithFormat:@"monovm_create_delegate(TMLMono.Bootstrap) 失败: 0x%x", delRc]);
             return 1;
         }
+
+        // Start the GC finalizer thread only after monovm_create_delegate lazily initialized Mono.
+        mono_gc_init_finalizer_thread();
 
         tml_bridge_log_line("Calling TMLMono.Bootstrap.EntryPoint.Run()...");
         int exitCode = runFn();
@@ -587,7 +539,6 @@ static int tml_sdl_main(int argc, char *argv[]) {
             show_fatal_alert_and_idle([NSString stringWithFormat:@"tModLoader 退出码：%d（查看日志 tModLoader-iOS.log）", exitCode]);
         }
 
-        mono_jit_cleanup(domain);
         return exitCode;
     }
 }
