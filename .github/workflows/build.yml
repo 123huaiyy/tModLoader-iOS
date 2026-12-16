@@ -48,6 +48,7 @@ jobs:
   deps-ios:
     name: Build iOS Static Libraries (SDL2 + FNA3D + FAudio + theorafile + libarchive)
     runs-on: macos-15-intel
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Restore or build iOS static dependencies
@@ -55,11 +56,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: deps-ios
-          key: deps-ios-v1-${{ hashFiles('scripts/build_deps_ios.sh') }}
-      - name: Install build tools & build deps
+          key: deps-ios-v2-${{ hashFiles('scripts/build_deps_ios.sh') }}
+      - name: Build static dependencies
         if: steps.cache-deps.outputs.cache-hit != 'true'
         run: |
-          brew install cmake ninja || true
+          command -v cmake >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install cmake
           bash scripts/build_deps_ios.sh deps-ios
       - uses: actions/upload-artifact@v4
         with:
@@ -69,7 +70,8 @@ jobs:
   desktop-test:
     name: macOS arm64 Mono 9 Interpreter Tests
     needs: [ harmony ]
-    runs-on: macos-15
+    runs-on: macos-14
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

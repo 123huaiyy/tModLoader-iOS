@@ -18,7 +18,7 @@ mkdir -p "$OUT/lib" "$OUT/include/SDL2" "$OUT/include/FNA3D" "$OUT/include/FAudi
 
 echo "::group::Build SDL2 2.30.11 (iOS arm64 static)"
 git clone --quiet --depth 1 --branch release-2.30.11 https://github.com/libsdl-org/SDL.git "$WORK/sdl"
-cmake -S "$WORK/sdl" -B "$WORK/sdl-build" -G Ninja \
+cmake -S "$WORK/sdl" -B "$WORK/sdl-build" \
     -DCMAKE_SYSTEM_NAME=iOS \
     -DCMAKE_OSX_SYSROOT="$SDK" \
     -DCMAKE_OSX_ARCHITECTURES=arm64 \
@@ -56,7 +56,7 @@ txt = txt.replace("MojoShader/profiles/mojoshader_profile_spirv.c", "")
 txt = txt.replace("-DMOJOSHADER_XNA4_VERTEX_TEXTURES", "-DMOJOSHADER_XNA4_VERTEX_TEXTURES -DSUPPORT_PROFILE_SPIRV=0 -DSUPPORT_PROFILE_GLSPIRV=0")
 open(p, "w", encoding="utf-8").write(txt)
 PY
-cmake -S "$WORK/fna3d" -B "$WORK/fna3d-build" -G Ninja \
+cmake -S "$WORK/fna3d" -B "$WORK/fna3d-build" \
     -DCMAKE_SYSTEM_NAME=iOS \
     -DCMAKE_OSX_SYSROOT="$SDK" \
     -DCMAKE_OSX_ARCHITECTURES=arm64 \
@@ -80,7 +80,7 @@ txt = open(p, "r", encoding="utf-8").read()
 txt = txt.replace("set(CMAKE_OSX_DEPLOYMENT_TARGET 10.9)", "# set(CMAKE_OSX_DEPLOYMENT_TARGET 10.9)")
 open(p, "w", encoding="utf-8").write(txt)
 PY
-cmake -S "$WORK/faudio" -B "$WORK/faudio-build" -G Ninja \
+cmake -S "$WORK/faudio" -B "$WORK/faudio-build" \
     -DCMAKE_SYSTEM_NAME=iOS \
     -DCMAKE_OSX_SYSROOT="$SDK" \
     -DCMAKE_OSX_ARCHITECTURES=arm64 \
@@ -134,7 +134,7 @@ LA_VER="3.7.7"
 curl -fsSL --retry 5 -o "$WORK/xz.tar.gz" \
     "https://github.com/tukaani-project/xz/releases/download/v${XZ_VER}/xz-${XZ_VER}.tar.gz"
 tar -xzf "$WORK/xz.tar.gz" -C "$WORK"
-cmake -S "$WORK/xz-${XZ_VER}" -B "$WORK/xz-build" -G Ninja \
+cmake -S "$WORK/xz-${XZ_VER}" -B "$WORK/xz-build" \
     -DCMAKE_SYSTEM_NAME=iOS \
     -DCMAKE_OSX_SYSROOT="$SDK" \
     -DCMAKE_OSX_ARCHITECTURES=arm64 \
@@ -150,7 +150,7 @@ cmake --install "$WORK/xz-build"
 curl -fsSL --retry 5 -o "$WORK/libarchive.tar.gz" \
     "https://github.com/libarchive/libarchive/releases/download/v${LA_VER}/libarchive-${LA_VER}.tar.gz"
 tar -xzf "$WORK/libarchive.tar.gz" -C "$WORK"
-cmake -S "$WORK/libarchive-${LA_VER}" -B "$WORK/la-build" -G Ninja \
+cmake -S "$WORK/libarchive-${LA_VER}" -B "$WORK/la-build" \
     -DCMAKE_SYSTEM_NAME=iOS \
     -DCMAKE_OSX_SYSROOT="$SDK" \
     -DCMAKE_OSX_ARCHITECTURES=arm64 \
