@@ -47,7 +47,7 @@ jobs:
 
   deps-ios:
     name: Build iOS Static Libraries (SDL2 + FNA3D + FAudio + theorafile + libarchive)
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - name: Restore or build iOS static dependencies
@@ -95,7 +95,7 @@ jobs:
   ios-build:
     name: Build tModLoader-iOS Shell IPA & Dotnet Base
     needs: [ harmony, deps-ios ]
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
