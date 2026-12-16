@@ -77,7 +77,7 @@ static int g_jit_detected = -1;
 #define P_TRACED 0x00000800
 #endif
 
-extern void mono_sv_set_jit_arena(void *rx_base, void *rw_base, size_t size);
+typedef void (*tml_set_jit_arena_fn)(void *rx_base, void *rw_base, size_t size);
 extern void mono_set_signal_chaining(int chain_signals);
 
 static char g_jit_status_text[128] = "解释器模式（兼容免越狱/无JIT）";
@@ -205,33 +205,37 @@ static int tml_setup_jit_arena(void) {
     if (attempted) return ok;
     attempted = 1;
 
-    const size_t sizes[] = { 96u * 1024u * 1024u, 64u * 1024u * 1024u, 48u * 1024u * 1024u };
-    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
-        size_t arena_sz = sizes[i];
-        vm_address_t rx_a = 0, rw_a = 0;
-        vm_prot_t cur_p = 0, max_p = 0;
-        kern_return_t kr = vm_allocate(mach_task_self(), &rx_a, (vm_size_t)arena_sz, VM_FLAGS_ANYWHERE);
-        if (kr != KERN_SUCCESS) continue;
+    tml_set_jit_arena_fn setArenaFn = (tml_set_jit_arena_fn)dlsym(RTLD_DEFAULT, "mono_sv_set_jit_arena");
 
-        kr = vm_remap(mach_task_self(), &rw_a, (vm_size_t)arena_sz, 0, VM_FLAGS_ANYWHERE,
-                      mach_task_self(), rx_a, FALSE, &cur_p, &max_p, VM_INHERIT_NONE);
-        if (kr == KERN_SUCCESS) kr = vm_protect(mach_task_self(), rw_a, (vm_size_t)arena_sz, FALSE, VM_PROT_READ | VM_PROT_WRITE);
-        if (kr == KERN_SUCCESS) kr = vm_protect(mach_task_self(), rx_a, (vm_size_t)arena_sz, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-        if (kr == KERN_SUCCESS) kr = vm_protect(mach_task_self(), rx_a, (vm_size_t)arena_sz, TRUE, VM_PROT_READ | VM_PROT_EXECUTE);
-        if (kr == KERN_SUCCESS) {
-            if (tml_is_debugger_traced() || tml_probe_exec_alias((uint8_t *)rx_a, (uint8_t *)rw_a)) {
-                mono_sv_set_jit_arena((void *)rx_a, (void *)rw_a, arena_sz);
-                tml_bridge_log_line([[NSString stringWithFormat:@"JIT arena ready (dual-map %zu MB, rx=%p rw=%p)",
-                                      arena_sz >> 20, (void *)rx_a, (void *)rw_a] UTF8String]);
-                ok = 1;
-                return 1;
+    if (setArenaFn) {
+        const size_t sizes[] = { 96u * 1024u * 1024u, 64u * 1024u * 1024u, 48u * 1024u * 1024u };
+        for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+            size_t arena_sz = sizes[i];
+            vm_address_t rx_a = 0, rw_a = 0;
+            vm_prot_t cur_p = 0, max_p = 0;
+            kern_return_t kr = vm_allocate(mach_task_self(), &rx_a, (vm_size_t)arena_sz, VM_FLAGS_ANYWHERE);
+            if (kr != KERN_SUCCESS) continue;
+
+            kr = vm_remap(mach_task_self(), &rw_a, (vm_size_t)arena_sz, 0, VM_FLAGS_ANYWHERE,
+                          mach_task_self(), rx_a, FALSE, &cur_p, &max_p, VM_INHERIT_NONE);
+            if (kr == KERN_SUCCESS) kr = vm_protect(mach_task_self(), rw_a, (vm_size_t)arena_sz, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+            if (kr == KERN_SUCCESS) kr = vm_protect(mach_task_self(), rx_a, (vm_size_t)arena_sz, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+            if (kr == KERN_SUCCESS) kr = vm_protect(mach_task_self(), rx_a, (vm_size_t)arena_sz, TRUE, VM_PROT_READ | VM_PROT_EXECUTE);
+            if (kr == KERN_SUCCESS) {
+                if (tml_is_debugger_traced() || tml_probe_exec_alias((uint8_t *)rx_a, (uint8_t *)rw_a)) {
+                    setArenaFn((void *)rx_a, (void *)rw_a, arena_sz);
+                    tml_bridge_log_line([[NSString stringWithFormat:@"JIT arena ready (dual-map %zu MB, rx=%p rw=%p)",
+                                          arena_sz >> 20, (void *)rx_a, (void *)rw_a] UTF8String]);
+                    ok = 1;
+                    return 1;
+                }
             }
+            if (rw_a) vm_deallocate(mach_task_self(), rw_a, (vm_size_t)arena_sz);
+            if (rx_a) vm_deallocate(mach_task_self(), rx_a, (vm_size_t)arena_sz);
         }
-        if (rw_a) vm_deallocate(mach_task_self(), rw_a, (vm_size_t)arena_sz);
-        if (rx_a) vm_deallocate(mach_task_self(), rx_a, (vm_size_t)arena_sz);
     }
 
-    // Fallback 1: Legacy RWX mmap probe (older iOS / TrollStore without W^X enforcement)
+    // Legacy RWX / MAP_JIT probe (iOS < 26, TrollStore, AltJIT, LiveContainer JIT)
     void *rwx = mmap(NULL, 16384, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (rwx != MAP_FAILED) {
         int probeOk = tml_is_debugger_traced() || tml_probe_exec_alias((uint8_t *)rwx, (uint8_t *)rwx);
@@ -244,30 +248,32 @@ static int tml_setup_jit_arena(void) {
     }
 
 #if defined(__aarch64__)
-    // Fallback 2: iOS 18.4+/26+ TXM under active StikDebug debugger (brk #0xf00d)
-    if (@available(iOS 18.4, *)) {
-        if (tml_is_debugger_traced()) {
-            size_t txm_sz = 64u * 1024u * 1024u;
-            void *txm_rx = tml_txm_prepare_region(NULL, txm_sz);
-            if (txm_rx) {
-                vm_address_t rw_a = 0;
-                vm_prot_t cur_p = 0, max_p = 0;
-                kern_return_t kr = vm_remap(mach_task_self(), &rw_a, (vm_size_t)txm_sz, 0, VM_FLAGS_ANYWHERE,
-                                            mach_task_self(), (vm_address_t)txm_rx, FALSE, &cur_p, &max_p, VM_INHERIT_NONE);
-                if (kr == KERN_SUCCESS &&
-                    (mprotect((void *)rw_a, txm_sz, PROT_READ | PROT_WRITE) == 0 ||
-                     vm_protect(mach_task_self(), rw_a, (vm_size_t)txm_sz, FALSE, VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS)) {
-                    if (tml_is_debugger_traced()) tml_txm_detach();
-                    if (tml_probe_exec_alias((uint8_t *)txm_rx, (uint8_t *)rw_a)) {
-                        mono_sv_set_jit_arena(txm_rx, (void *)rw_a, txm_sz);
-                        tml_bridge_log_line([[NSString stringWithFormat:@"JIT arena ready (TXM 64 MB, rx=%p rw=%p)",
-                                              txm_rx, (void *)rw_a] UTF8String]);
-                        ok = 1;
-                        return 1;
+    // iOS 18.4+/26+ TXM under active StikDebug debugger (requires runtime with mono_sv_set_jit_arena)
+    if (setArenaFn) {
+        if (@available(iOS 18.4, *)) {
+            if (tml_is_debugger_traced()) {
+                size_t txm_sz = 64u * 1024u * 1024u;
+                void *txm_rx = tml_txm_prepare_region(NULL, txm_sz);
+                if (txm_rx) {
+                    vm_address_t rw_a = 0;
+                    vm_prot_t cur_p = 0, max_p = 0;
+                    kern_return_t kr = vm_remap(mach_task_self(), &rw_a, (vm_size_t)txm_sz, 0, VM_FLAGS_ANYWHERE,
+                                                mach_task_self(), (vm_address_t)txm_rx, FALSE, &cur_p, &max_p, VM_INHERIT_NONE);
+                    if (kr == KERN_SUCCESS &&
+                        (mprotect((void *)rw_a, txm_sz, PROT_READ | PROT_WRITE) == 0 ||
+                         vm_protect(mach_task_self(), rw_a, (vm_size_t)txm_sz, FALSE, VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS)) {
+                        if (tml_is_debugger_traced()) tml_txm_detach();
+                        if (tml_probe_exec_alias((uint8_t *)txm_rx, (uint8_t *)rw_a)) {
+                            setArenaFn(txm_rx, (void *)rw_a, txm_sz);
+                            tml_bridge_log_line([[NSString stringWithFormat:@"JIT arena ready (TXM 64 MB, rx=%p rw=%p)",
+                                                  txm_rx, (void *)rw_a] UTF8String]);
+                            ok = 1;
+                            return 1;
+                        }
+                        vm_deallocate(mach_task_self(), rw_a, (vm_size_t)txm_sz);
+                    } else if (rw_a) {
+                        vm_deallocate(mach_task_self(), rw_a, (vm_size_t)txm_sz);
                     }
-                    vm_deallocate(mach_task_self(), rw_a, (vm_size_t)txm_sz);
-                } else if (rw_a) {
-                    vm_deallocate(mach_task_self(), rw_a, (vm_size_t)txm_sz);
                 }
             }
         }
