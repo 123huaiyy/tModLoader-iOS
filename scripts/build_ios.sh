@@ -21,7 +21,7 @@ trap 'rm -rf "$WORK"' EXIT
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 CLANG="$(xcrun --sdk iphoneos -f clang)"
 SWIFTC="$(xcrun --sdk iphoneos -f swiftc)"
-TOOLCHAIN_LIB="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/iphoneos"
+SWIFT_TOOLCHAIN_LIB="$(dirname "$SWIFTC")/../lib/swift/iphoneos"
 
 echo "::group::Download Microsoft.NETCore.App.Runtime.Mono.ios-arm64 $NET_VER"
 NUPKG="$WORK/mono-ios-runtime.nupkg"
@@ -30,19 +30,23 @@ curl -fsSL --retry 5 -o "$NUPKG" \
 mkdir -p "$WORK/rtpack"
 unzip -q "$NUPKG" -d "$WORK/rtpack"
 RTPACK_IOS="$WORK/rtpack/runtimes/ios-arm64"
-MONO_INC="$RTPACK_IOS/native/include/mono-2.0"
-[ -d "$MONO_INC" ] || MONO_INC="$RTPACK_IOS/native/include"
+RTPACK_NATIVE="$RTPACK_IOS/native"
+RTPACK_LIB="$RTPACK_IOS/lib/net9.0"
+MONO_INC="$RTPACK_NATIVE/include/mono-2.0"
+[ -d "$MONO_INC" ] || MONO_INC="$RTPACK_NATIVE/include"
 echo "::endgroup::"
 
 echo "::group::Prepare managed assemblies & patcher"
 DOTNET_STAGE="$WORK/dotnet"
 mkdir -p "$DOTNET_STAGE"
-cp "$RTPACK_IOS/lib/net9.0/"*.dll "$DOTNET_STAGE/"
-if [ -f "$RTPACK_IOS/native/icudt.dat" ]; then
-    cp "$RTPACK_IOS/native/icudt.dat" "$DOTNET_STAGE/icudt.dat"
+cp "$RTPACK_LIB/"*.dll "$DOTNET_STAGE/"
+if [ -f "$RTPACK_NATIVE/System.Private.CoreLib.dll" ]; then
+    cp "$RTPACK_NATIVE/System.Private.CoreLib.dll" "$DOTNET_STAGE/System.Private.CoreLib.dll"
+fi
+if [ -f "$RTPACK_NATIVE/icudt.dat" ]; then
+    cp "$RTPACK_NATIVE/icudt.dat" "$DOTNET_STAGE/icudt.dat"
 fi
 
-# Build TMLMono.GameFixes, TMLMono.Bootstrap, and TMLMono.Patcher
 dotnet build "$ROOT/managed/TMLMono.GameFixes/TMLMono.GameFixes.csproj" -c Release -o "$WORK/fixes-out" --nologo
 dotnet build "$ROOT/managed/TMLMono.Bootstrap/TMLMono.Bootstrap.csproj" -c Release -o "$WORK/boot-out" --nologo
 dotnet publish "$ROOT/managed/TMLMono.Patcher/TMLMono.Patcher.csproj" -c Release -o "$WORK/patcher-out" --nologo
@@ -59,22 +63,25 @@ echo "::endgroup::"
 echo "::group::AOT-compile System.Private.CoreLib.dll for ios-arm64"
 AOT_CROSS="$MONO_IOS/cross/mono-aot-cross"
 chmod +x "$AOT_CROSS"
-# Workaround for macOS gatekeeper if downloaded from release archive
 xattr -cr "$AOT_CROSS" 2>/dev/null || true
-MONO_PATH="$DOTNET_STAGE" "$AOT_CROSS" \
-    --aot=asmonly,static,interp,data-outfile="$DOTNET_STAGE/System.Private.CoreLib.aotdata",outfile="$WORK/System.Private.CoreLib.s" \
-    "$DOTNET_STAGE/System.Private.CoreLib.dll"
+
+CORE_AOT_ARGS="static,asmonly,direct-icalls,full,interp,mtriple=arm64-ios"
+CORE_AOT_ARGS+=",ntrampolines=16384,nrgctx-trampolines=16384,nimt-trampolines=2048"
+CORE_AOT_ARGS+=",ngsharedvt-trampolines=16384,nftnptr-arg-trampolines=8192,nunbox-arbitrary-trampolines=4096"
+CORE_AOT_ARGS+=",outfile=$WORK/System.Private.CoreLib.s"
+
+MONO_PATH="$DOTNET_STAGE" "$AOT_CROSS" --aot="$CORE_AOT_ARGS" "$DOTNET_STAGE/System.Private.CoreLib.dll"
 "$CLANG" -isysroot "$SDK" -arch arm64 -miphoneos-version-min="$MIN_IOS" -O2 \
     -c "$WORK/System.Private.CoreLib.s" -o "$WORK/System.Private.CoreLib.o"
-ls -lh "$WORK/System.Private.CoreLib.o" "$DOTNET_STAGE/System.Private.CoreLib.aotdata" 2>/dev/null || true
+ls -lh "$WORK/System.Private.CoreLib.o"
 echo "::endgroup::"
 
 echo "::group::Generate static native_syms.c (BCL + SDL2 + FNA3D + FAudio + theorafile)"
 BCL_LIBS=()
 for lib in libSystem.Native.a libSystem.IO.Compression.Native.a libSystem.Security.Cryptography.Native.Apple.a \
            libSystem.Globalization.Native.a libSystem.Net.Security.Native.a; do
-    if [ -f "$RTPACK_IOS/native/$lib" ]; then
-        BCL_LIBS+=("$RTPACK_IOS/native/$lib")
+    if [ -f "$RTPACK_NATIVE/$lib" ]; then
+        BCL_LIBS+=("$RTPACK_NATIVE/$lib")
     elif [ -f "$MONO_IOS/lib/$lib" ]; then
         BCL_LIBS+=("$MONO_IOS/lib/$lib")
     fi
@@ -92,30 +99,37 @@ for arg in sys.argv[2:]:
     else:
         groups[gi].append(arg)
 
-c_ident = re.compile(r"^_[A-Za-z_][A-Za-z0-9_]*$")
-blacklist = {"_main", "_SDL_main"}
+patterns = [
+    re.compile(r"^(SystemNative_|CompressionNative_|Brotli|AppleCryptoNative_|GlobalizationNative_|NetSecurityNative_)"),
+    re.compile(r"^SDL_"),
+    re.compile(r"^FNA3D_"),
+    re.compile(r"^(FAudio|FACT|F3DAudio|FAPOBase|stb_vorbis|XNA_)"),
+    re.compile(r"^tf_"),
+]
+c_ident = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+blacklist = {"main", "SDL_main"}
 
-def extract_syms(archives):
+def extract_syms(archives, pat):
     syms = set()
     for a in archives:
-        out = subprocess.check_output(["nm", "-g", "--defined-only", a], text=True, errors="ignore")
+        out = subprocess.check_output(["nm", "-gU", a], text=True, errors="ignore")
         for line in out.splitlines():
             parts = line.strip().split()
             if len(parts) >= 3 and parts[-2] == "T":
-                s = parts[-1]
+                raw = parts[-1]
             elif len(parts) == 2 and parts[0] == "T":
-                s = parts[1]
+                raw = parts[1]
             else:
                 continue
-            if not c_ident.match(s):
+            s = raw[1:] if raw.startswith("_") else raw
+            if not c_ident.match(s) or s in blacklist:
                 continue
-            if s in blacklist or s.startswith("_OBJC_") or s.startswith("___"):
-                continue
-            syms.add(s[1:])
+            if pat.match(s):
+                syms.add(s)
     return sorted(syms)
 
 names = ["bcl", "sdl", "fna3d", "faudio", "theora"]
-extracted = [extract_syms(g) for g in groups]
+extracted = [extract_syms(g, pat) for g, pat in zip(groups, patterns)]
 all_decls = sorted({s for lst in extracted for s in lst})
 
 with open(out_c, "w", encoding="utf-8") as f:
@@ -154,7 +168,7 @@ OBJS=("$WORK/System.Private.CoreLib.o")
 
 "$CLANG" "${COMMON_CFLAGS[@]}" -fobjc-arc -c "$ROOT/native/bridge.m" -o "$OBJ_DIR/bridge.o"
 "$CLANG" "${COMMON_CFLAGS[@]}" -fobjc-arc -c "$ROOT/native/sdl_shim.m" -o "$OBJ_DIR/sdl_shim.o"
-"$CLANG" "${COMMON_CFLAGS[@]}" -fobjc-arc -DSV_USE_LIBARCHIVE -c "$ROOT/native/SVArchiveExtractor.m" -o "$OBJ_DIR/SVArchiveExtractor.o"
+"$CLANG" "${COMMON_CFLAGS[@]}" -fobjc-arc -DSV_USE_LIBARCHIVE=1 -c "$ROOT/native/SVArchiveExtractor.m" -o "$OBJ_DIR/SVArchiveExtractor.o"
 "$CLANG" "${COMMON_CFLAGS[@]}" -fobjc-arc -c "$ROOT/native/SVDownloader.m" -o "$OBJ_DIR/SVDownloader.o"
 "$CLANG" "${COMMON_CFLAGS[@]}" -c "$ROOT/native/SVZipArchive.c" -o "$OBJ_DIR/SVZipArchive.o"
 "$CLANG" "${COMMON_CFLAGS[@]}" -c "$DEPS_DIR/src/lz4.c" -o "$OBJ_DIR/lz4.o"
@@ -189,9 +203,10 @@ done < <(find "$ROOT/native/ui" "$ROOT/native/workshop" -name '*.swift' -print0 
     -O \
     -module-name TMLMonoSwift \
     -import-objc-header "$ROOT/native/TMLMono-Bridging-Header.h" \
-    -I"$DEPS_DIR/include" \
-    -I"$DEPS_DIR/include/SDL2" \
+    -I"$ROOT/native" -I"$ROOT/native/ui" -I"$ROOT/native/workshop" \
+    -I"$DEPS_DIR/include" -I"$DEPS_DIR/include/SDL2" \
     -parse-as-library \
+    -whole-module-optimization \
     -emit-object -o "$OBJ_DIR/TMLMonoSwift.o" \
     "${SWIFT_SRCS[@]}"
 OBJS+=("$OBJ_DIR/TMLMonoSwift.o")
@@ -201,10 +216,20 @@ echo "::group::Link Payload/tModLoader.app/tModLoader"
 APP_BUNDLE="$WORK/Payload/tModLoader.app"
 mkdir -p "$APP_BUNDLE/dotnet"
 cp "$ROOT/native/Info.plist" "$APP_BUNDLE/Info.plist"
+printf 'APPL????' > "$APP_BUNDLE/PkgInfo"
 cp "$DOTNET_STAGE/"* "$APP_BUNDLE/dotnet/"
 
-MONO_ARCHIVE_LIBS=("$MONO_IOS/lib/"*.a)
-"$CLANG" -isysroot "$SDK" -arch arm64 -miphoneos-version-min="$MIN_IOS" -ObjC \
+MONO_LIB="$MONO_IOS/lib"
+MONO_ARCHIVE_LIBS=("$MONO_LIB/libmonosgen-2.0.a")
+for comp in libmono-component-marshal-ilgen-static.a \
+            libmono-component-hot_reload-stub-static.a \
+            libmono-component-debugger-stub-static.a \
+            libmono-component-diagnostics_tracing-stub-static.a; do
+    [ -f "$MONO_LIB/$comp" ] && MONO_ARCHIVE_LIBS+=("$MONO_LIB/$comp")
+done
+
+"$CLANG" -isysroot "$SDK" -arch arm64 -miphoneos-version-min="$MIN_IOS" \
+    -Wl,-pie -Wl,-export_dynamic -ObjC \
     "${OBJS[@]}" \
     "$DEPS_DIR/lib/libFNA3D.a" \
     "$DEPS_DIR/lib/libmojoshader.a" \
@@ -215,17 +240,18 @@ MONO_ARCHIVE_LIBS=("$MONO_IOS/lib/"*.a)
     "$DEPS_DIR/lib/liblzma.a" \
     "${MONO_ARCHIVE_LIBS[@]}" \
     "${BCL_LIBS[@]}" \
-    -L"$SDK/usr/lib/swift" -L"$TOOLCHAIN_LIB" \
+    -L"$SDK/usr/lib/swift" -L"$SWIFT_TOOLCHAIN_LIB" \
     -Wl,-rpath,/usr/lib/swift -Wl,-rpath,@executable_path/Frameworks \
-    -framework Foundation -framework UIKit -framework CoreFoundation \
-    -framework CoreGraphics -framework CoreMotion -framework CoreHaptics \
+    -framework Foundation -framework UIKit -framework SwiftUI -framework WebKit \
+    -framework CoreFoundation -framework CoreGraphics -framework CoreMotion -framework CoreHaptics \
     -framework GameController -framework Metal -framework QuartzCore -framework OpenGLES \
-    -framework AudioToolbox -framework CoreAudio -framework AVFoundation \
-    -framework Security -framework SystemConfiguration -framework Network \
+    -framework AudioToolbox -framework CoreAudio -framework AVFoundation -framework CoreBluetooth \
+    -framework Security -framework CryptoKit -framework SystemConfiguration -framework Network \
     -framework UniformTypeIdentifiers -framework CoreText -framework ImageIO -framework CoreServices \
     -lz -lbz2 -liconv -lc++ -lresolv \
     -o "$APP_BUNDLE/tModLoader"
 
+codesign --force --sign - "$APP_BUNDLE/tModLoader" || true
 ls -lh "$APP_BUNDLE/tModLoader"
 echo "::endgroup::"
 
