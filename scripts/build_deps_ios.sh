@@ -73,12 +73,24 @@ echo "::endgroup::"
 
 echo "::group::Build FAudio 23.10 (iOS arm64 static)"
 git clone --quiet --depth 1 --branch 23.10 https://github.com/FNA-XNA/FAudio.git "$WORK/faudio"
-python3 - <<'PY' "$WORK/faudio/CMakeLists.txt"
-import sys
-p = sys.argv[1]
-txt = open(p, "r", encoding="utf-8").read()
+python3 - <<'PY' "$WORK/faudio"
+import glob, os, sys
+root = sys.argv[1]
+cm = os.path.join(root, "CMakeLists.txt")
+txt = open(cm, "r", encoding="utf-8").read()
 txt = txt.replace("set(CMAKE_OSX_DEPLOYMENT_TARGET 10.9)", "# set(CMAKE_OSX_DEPLOYMENT_TARGET 10.9)")
-open(p, "w", encoding="utf-8").write(txt)
+open(cm, "w", encoding="utf-8").write(txt)
+
+# F3DAUDIO_DISTANCE_CURVE sits inside #pragma pack(push, 1) (size 12, align 1) yet starts with
+# a pointer field; align static instances to 8 bytes so arm64 Mach-O chained fixups don't reject
+# unaligned pointers in F3DAudioCalculate / FACT3DCalculate.
+for cfile in glob.glob(os.path.join(root, "src", "*.c")):
+    s = open(cfile, "r", encoding="utf-8").read()
+    ns = s.replace("static F3DAUDIO_DISTANCE_CURVE ", "static __attribute__((aligned(8))) F3DAUDIO_DISTANCE_CURVE ")
+    ns = ns.replace("static const F3DAUDIO_DISTANCE_CURVE ", "static const __attribute__((aligned(8))) F3DAUDIO_DISTANCE_CURVE ")
+    if ns != s:
+        open(cfile, "w", encoding="utf-8").write(ns)
+        print("Patched F3DAUDIO_DISTANCE_CURVE alignment in", os.path.basename(cfile))
 PY
 cmake -S "$WORK/faudio" -B "$WORK/faudio-build" \
     -DCMAKE_SYSTEM_NAME=iOS \
