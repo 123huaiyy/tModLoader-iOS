@@ -210,6 +210,7 @@ while IFS= read -r -d '' f; do
 done < <(find "$ROOT/native/ui" "$ROOT/native/workshop" -name '*.swift' -print0 | sort -z)
 
 "$SWIFTC" \
+    -swift-version 5 \
     -target "arm64-apple-ios${MIN_IOS}" \
     -sdk "$SDK" \
     -O \
