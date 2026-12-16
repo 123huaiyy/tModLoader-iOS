@@ -10,7 +10,8 @@ param(
     [string]$TmlZip = "",
     [string]$TerrariaDir = "E:\移植5\Terraria\Terraria-1.4.6.2-portable\Terraria",
     [string]$OutIpa = "",
-    [string]$DotnetExe = ""
+    [string]$DotnetExe = "",
+    [string]$StageDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -52,7 +53,7 @@ if (-not $TmlZip) {
 }
 if (-not (Test-Path $TmlZip)) { throw "tModLoader.zip not found: $TmlZip" }
 
-$Stage = Join-Path $RepoRoot "work\ipa_stage"
+$Stage = if ($StageDir) { $StageDir } else { Join-Path $RepoRoot "work\ipa_stage" }
 if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
 New-Item -ItemType Directory -Force $Stage | Out-Null
 
