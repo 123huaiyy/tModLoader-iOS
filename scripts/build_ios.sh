@@ -62,8 +62,20 @@ echo "::endgroup::"
 
 echo "::group::AOT-compile System.Private.CoreLib.dll for ios-arm64"
 AOT_CROSS="$MONO_IOS/cross/mono-aot-cross"
-chmod +x "$AOT_CROSS"
+chmod +x "$AOT_CROSS" 2>/dev/null || true
 xattr -cr "$AOT_CROSS" 2>/dev/null || true
+
+if ! "$AOT_CROSS" --version >/dev/null 2>&1; then
+    echo "Host $(uname -m) cannot run $AOT_CROSS directly; fetching NuGet osx-x64 -> ios-arm64 cross compiler ($NET_VER)..."
+    AOT_NUPKG="$WORK/mono-aot-cross.nupkg"
+    curl -fsSL --retry 5 -o "$AOT_NUPKG" \
+        "https://api.nuget.org/v3-flatcontainer/microsoft.netcore.app.runtime.aot.osx-x64.cross.ios-arm64/${NET_VER}/microsoft.netcore.app.runtime.aot.osx-x64.cross.ios-arm64.${NET_VER}.nupkg"
+    mkdir -p "$WORK/aotpack"
+    unzip -q "$AOT_NUPKG" -d "$WORK/aotpack"
+    AOT_CROSS="$(find "$WORK/aotpack" -name 'mono-aot-cross' -type f | head -n 1)"
+    chmod +x "$AOT_CROSS"
+    xattr -cr "$AOT_CROSS" 2>/dev/null || true
+fi
 
 CORE_AOT_ARGS="static,asmonly,direct-icalls,full,interp,mtriple=arm64-ios"
 CORE_AOT_ARGS+=",ntrampolines=16384,nrgctx-trampolines=16384,nimt-trampolines=2048"
