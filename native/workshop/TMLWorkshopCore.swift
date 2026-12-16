@@ -145,7 +145,7 @@ final class TMLWorkshopService: ObservableObject {
             }
 
             let effectiveOrder: SteamWorkshopRequests.Order = trimmed.isEmpty ? order : .search
-            let resp: (eresult: Int, body: Data)
+            let resp: (eresult: Int32, body: Data)
             if effectiveOrder == .subscribed && trimmed.isEmpty {
                 resp = try await session.callServiceMethodWithResult(
                     method: .workshopGetUserFiles,
