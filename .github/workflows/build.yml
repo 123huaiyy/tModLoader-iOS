@@ -45,12 +45,17 @@ jobs:
       - name: Run managed self-tests (CrashSentinel + ModCompatRewriter)
         run: dotnet run --project managed/TMLMono.Tests/TMLMono.Tests.csproj -c Release
 
-  deps-ios:
-    name: Build iOS Static Libraries (SDL2 + FNA3D + FAudio + theorafile + libarchive)
+  ios-build:
+    name: Build tModLoader-iOS Shell IPA & Dotnet Base
+    needs: [ harmony, managed ]
     runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: harmony
+          path: out-harmony
       - name: Restore or build iOS static dependencies
         id: cache-deps
         uses: actions/cache@v4
@@ -62,14 +67,31 @@ jobs:
         run: |
           command -v cmake >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install cmake
           bash scripts/build_deps_ios.sh deps-ios
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+      - name: Fetch prebuilt patched Mono 9 iOS arm64 runtime (fallback to source build)
+        run: |
+          mkdir -p mono-ios
+          if curl -fsSL --retry 3 -o mono-ios.tar.gz "$PREBUILT_MONO_URL_BASE/mono-ios-arm64.tar.gz"; then
+            tar -xzf mono-ios.tar.gz -C mono-ios
+          else
+            bash mono/build-mono.sh ios mono-ios
+          fi
+      - name: Compile native/Swift + AOT CoreLib + link IPA shell
+        run: bash scripts/build_ios.sh mono-ios out-harmony deps-ios out-ios
       - uses: actions/upload-artifact@v4
         with:
-          name: deps-ios
-          path: deps-ios/
+          name: tModLoader-iOS-artifacts
+          path: |
+            out-ios/tModLoader-iOS-Shell-unsigned.ipa
+            out-ios/TMLMono-dotnet-base.zip
 
   desktop-test:
     name: macOS arm64 Mono 9 Interpreter Tests
-    needs: [ harmony ]
+    needs: [ harmony, ios-build ]
     runs-on: macos-15
     continue-on-error: true
     timeout-minutes: 25
@@ -94,40 +116,3 @@ jobs:
           fi
       - name: Run TMLMono.Tests & HarmonyTest under Mono 9 Interpreter
         run: bash scripts/test_desktop.sh mono-osx out-harmony
-
-  ios-build:
-    name: Build tModLoader-iOS Shell IPA & Dotnet Base
-    needs: [ harmony, deps-ios ]
-    runs-on: macos-15-intel
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: harmony
-          path: out-harmony
-      - uses: actions/download-artifact@v4
-        with:
-          name: deps-ios
-          path: deps-ios
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: |
-            8.0.x
-            9.0.x
-      - name: Fetch prebuilt patched Mono 9 iOS arm64 runtime (fallback to source build)
-        run: |
-          mkdir -p mono-ios
-          if curl -fsSL --retry 3 -o mono-ios.tar.gz "$PREBUILT_MONO_URL_BASE/mono-ios-arm64.tar.gz"; then
-            tar -xzf mono-ios.tar.gz -C mono-ios
-          else
-            bash mono/build-mono.sh ios mono-ios
-          fi
-      - name: Compile native/Swift + AOT CoreLib + link IPA shell
-        run: bash scripts/build_ios.sh mono-ios out-harmony deps-ios out-ios
-      - uses: actions/upload-artifact@v4
-        with:
-          name: tModLoader-iOS-artifacts
-          path: |
-            out-ios/tModLoader-iOS-Shell-unsigned.ipa
-            out-ios/TMLMono-dotnet-base.zip
