@@ -102,6 +102,8 @@ public static class CompatDesktopStubs
     public static int ReturnZeroInt() => 0;
     public static int ReturnOneInt() => 1;
     public static long ReturnZeroLong() => 0L;
+    public static float ReturnZeroFloat() => 0f;
+    public static double ReturnZeroDouble() => 0.0;
     public static bool ReturnFalseBool() => false;
     public static bool ReturnTrueBool() => true;
     public static IntPtr ReturnZeroPtr() => IntPtr.Zero;

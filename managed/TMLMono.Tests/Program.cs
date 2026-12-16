@@ -101,6 +101,9 @@ internal static class Program
             throw new InvalidOperationException("Ionic.Zip.Reduced reference was not rewritten");
         if (rewritten.MainModule.AssemblyReferences.First(a => a.Name == "0Harmony").Version != new Version(2, 4, 2, 0))
             throw new InvalidOperationException("0Harmony version was not unified to 2.4.2.0");
+        MethodDefinition msgBox = rewritten.MainModule.GetType("FakeMod.Entry").Methods.First(m => m.Name == "MessageBoxW");
+        if (msgBox.IsPInvokeImpl || msgBox.HasPInvokeInfo || !msgBox.HasBody)
+            throw new InvalidOperationException($"MessageBoxW PInvoke was not cleanly stubbed (IsPInvoke={msgBox.IsPInvokeImpl}, HasPInvoke={msgBox.HasPInvokeInfo}, HasBody={msgBox.HasBody})");
 
         Directory.Delete(tmp, true);
         Console.WriteLine("  [PASS] ModCompatRewriter (P/Invoke + 0Harmony + DotNetZip + cache path)");
@@ -123,10 +126,14 @@ internal static class Program
         if (!Directory.Exists(saveRoot) || !Directory.Exists(logDir) || !Directory.Exists(archiveDir))
             throw new InvalidOperationException("Log/Archive directories were not created");
 
+        TmlRuntimeHooks.SetEntryAssembly(typeof(Program).Assembly);
+        if (TmlRuntimeHooks.GetEntryAssembly() != typeof(Program).Assembly)
+            throw new InvalidOperationException("SetEntryAssembly / GetEntryAssembly mismatch");
+        TmlRuntimeHooks.LogFatalException("smoke fatal context", new InvalidOperationException("smoke inner"));
         TmlRuntimeHooks.ReportFatalError("smoke fatal hook check");
 
         Directory.Delete(tmp, true);
-        Console.WriteLine("  [PASS] Logging/Archive paths + ReportFatalError hook");
+        Console.WriteLine("  [PASS] Logging/Archive paths + EntryAssembly + ReportFatalError hooks");
     }
 
     private static void TestMonoModInterpDetour()

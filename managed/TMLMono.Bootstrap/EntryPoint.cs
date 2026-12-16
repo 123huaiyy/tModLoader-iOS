@@ -67,6 +67,7 @@ public static class EntryPoint
 
             TmlRuntimeHooks.ReportLoadingProgress(0.10f, "正在加载 tModLoader 核心引擎...");
             Assembly tmlAsm = AssemblyLoadContext.Default.LoadFromAssemblyPath(tmlPath);
+            TmlRuntimeHooks.SetEntryAssembly(tmlAsm);
             RegisterResolverForAssembly(tmlAsm);
 
             Type? entryType = tmlAsm.GetType("Terraria.MonoLaunch") ?? tmlAsm.GetType("Terraria.Program");
@@ -86,10 +87,12 @@ public static class EntryPoint
         }
         catch (TargetInvocationException tie)
         {
+            Exception root = tie.InnerException ?? tie;
             TmlRuntimeHooks.ReportLoadingStatus("启动异常，请点击右侧齿轮查看日志");
-            Console.WriteLine($"[TMLMono.Bootstrap] FATAL inner exception: {tie.InnerException ?? tie}");
+            Console.WriteLine($"[TMLMono.Bootstrap] FATAL inner exception: {root}");
             Console.Out.Flush();
             ModControlStore.FlushReport();
+            TmlRuntimeHooks.ReportFatalError(root.ToString());
             return 1;
         }
         catch (Exception ex)
@@ -98,6 +101,7 @@ public static class EntryPoint
             Console.WriteLine($"[TMLMono.Bootstrap] FATAL exception: {ex}");
             Console.Out.Flush();
             ModControlStore.FlushReport();
+            TmlRuntimeHooks.ReportFatalError(ex.ToString());
             return 1;
         }
     }

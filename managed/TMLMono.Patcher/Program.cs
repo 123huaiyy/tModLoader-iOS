@@ -61,8 +61,29 @@ internal static class Program
 
     private static string FindLib(string tmlDir, string fileName)
     {
-        string? hit = Directory.EnumerateFiles(tmlDir, fileName, SearchOption.AllDirectories)
-            .FirstOrDefault(p => !p.Contains($"{Path.DirectorySeparatorChar}Native{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase));
+        var candidates = Directory.EnumerateFiles(tmlDir, fileName, SearchOption.AllDirectories)
+            .Where(p => !p.Contains($"{Path.DirectorySeparatorChar}Native{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(p => p.Contains($"{Path.DirectorySeparatorChar}runtimes{Path.DirectorySeparatorChar}osx{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) ? 0
+                : p.Contains($"{Path.DirectorySeparatorChar}runtimes{Path.DirectorySeparatorChar}linux{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) ? 1
+                : p.Contains($"{Path.DirectorySeparatorChar}runtimes{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) ? 2 : 3)
+            .ToList();
+
+        foreach (string p in candidates)
+        {
+            try
+            {
+                using var m = ModuleDefinition.ReadModule(p);
+                bool isRef = m.Assembly.CustomAttributes.Any(a =>
+                    a.AttributeType.FullName == "System.Runtime.CompilerServices.ReferenceAssemblyAttribute");
+                if (!isRef)
+                    return p;
+            }
+            catch
+            {
+            }
+        }
+
+        string? hit = candidates.FirstOrDefault();
         if (hit == null)
             throw new FileNotFoundException($"Required tModLoader library not found: {fileName}", fileName);
         return hit;
@@ -190,7 +211,8 @@ internal static class Program
         }
 
         int pInvokes = StubDesktopPInvokes(mod, stubsType, extraModules: new[] { "Foundation" });
-        Console.WriteLine($"  ReLogic.dll: stubbed {pInvokes} desktop/OSX P/Invokes");
+        int entryCalls = RedirectEntryAssemblyCalls(mod, hooksType);
+        Console.WriteLine($"  ReLogic.dll: stubbed {pInvokes} desktop/OSX P/Invokes, EntryAssembly calls={entryCalls}");
 
         resolver.SynthesizeMissing(mod);
         asm.Write(dstPath);
@@ -222,8 +244,10 @@ internal static class Program
 
         // Stub emscripten_* P/Invokes if present so static analysis stays clean
         TypeDefinition stubsType = RequireType(fixesMod, "TMLMono.GameFixes.CompatDesktopStubs");
+        TypeDefinition hooksType = RequireType(fixesMod, "TMLMono.GameFixes.TmlRuntimeHooks");
         int pInvokes = StubDesktopPInvokes(mod, stubsType, extraModules: new[] { "__Native" });
-        Console.WriteLine($"  FNA.dll: stubbed {pInvokes} non-iOS P/Invokes");
+        int entryCalls = RedirectEntryAssemblyCalls(mod, hooksType);
+        Console.WriteLine($"  FNA.dll: stubbed {pInvokes} non-iOS P/Invokes, EntryAssembly calls={entryCalls}");
 
         resolver.SynthesizeMissing(mod);
         asm.Write(dstPath);
@@ -404,7 +428,7 @@ internal static class Program
             Console.WriteLine("  tModLoader.dll: Logging.LogDir -> Documents/Terraria/tModLoader/Logs");
         }
 
-        // 4.5c ErrorReporting.FatalExit(string) -> show native iOS fatal alert & log before exit
+        // 4.5c ErrorReporting.FatalExit(string) & FatalExit(string, Exception) -> log full exception + native iOS alert before exit
         {
             TypeDefinition errType = RequireType(mod, "Terraria.ModLoader.Engine.ErrorReporting");
             MethodDefinition fatalExit = errType.Methods.First(m =>
@@ -419,7 +443,24 @@ internal static class Program
             il.InsertBefore(anchor, il.Create(OpCodes.Ldarg_0));
             il.InsertBefore(anchor, il.Create(OpCodes.Call, reportFatal));
             fatalExit.Body.OptimizeMacros();
-            Console.WriteLine("  tModLoader.dll: ErrorReporting.FatalExit -> native iOS alert + log");
+
+            MethodDefinition? fatalExitEx = errType.Methods.FirstOrDefault(m =>
+                m.Name == "FatalExit" && m.Parameters.Count == 2 &&
+                m.Parameters[0].ParameterType.FullName == "System.String" &&
+                m.Parameters[1].ParameterType.FullName == "System.Exception");
+            if (fatalExitEx != null && fatalExitEx.HasBody)
+            {
+                MethodReference logFatalEx = mod.ImportReference(RequireMethod(hooksType, "LogFatalException", 2));
+                fatalExitEx.Body.SimplifyMacros();
+                ILProcessor exIl = fatalExitEx.Body.GetILProcessor();
+                Instruction first = fatalExitEx.Body.Instructions[0];
+                exIl.InsertBefore(first, exIl.Create(OpCodes.Ldarg_0));
+                exIl.InsertBefore(first, exIl.Create(OpCodes.Ldarg_1));
+                exIl.InsertBefore(first, exIl.Create(OpCodes.Call, logFatalEx));
+                fatalExitEx.Body.OptimizeMacros();
+            }
+
+            Console.WriteLine("  tModLoader.dll: ErrorReporting.FatalExit -> native iOS alert + exception logger");
         }
 
         // 4.5d TMLContentManager.TryFixFileCasings -> safe no-op for read-only iOS AppBundle
@@ -644,11 +685,12 @@ internal static class Program
             Console.WriteLine("  tModLoader.dll: UIModBrowser.OnActivate -> opens SwiftUI Steam Workshop");
         }
 
-        // 4.13 Guard Console.*, Process.Start, and desktop P/Invokes across tModLoader.dll
+        // 4.13 Guard Console.*, Process.Start, EntryAssembly, and desktop P/Invokes across tModLoader.dll
         int consCount = PatchConsoleCalls(mod, stubsType);
         int procCount = PatchProcessStartCalls(mod, stubsType);
         int pinvokeCount = StubDesktopPInvokes(mod, stubsType, extraModules: new[] { "libc" });
-        Console.WriteLine($"  tModLoader.dll: Console guards={consCount}, Process.Start={procCount}, P/Invokes stubbed={pinvokeCount}");
+        int entryCount = RedirectEntryAssemblyCalls(mod, hooksType);
+        Console.WriteLine($"  tModLoader.dll: Console guards={consCount}, Process.Start={procCount}, P/Invokes stubbed={pinvokeCount}, EntryAssembly={entryCount}");
 
         resolver.SynthesizeMissing(mod);
         asm.Write(dstPath);
@@ -781,6 +823,8 @@ internal static class Program
                     "System.Boolean" => "ReturnFalseBool",
                     "System.Int32" or "System.UInt32" or "System.Int16" or "System.UInt16" or "System.Byte" or "System.SByte" => "ReturnZeroInt",
                     "System.Int64" or "System.UInt64" => "ReturnZeroLong",
+                    "System.Single" => "ReturnZeroFloat",
+                    "System.Double" => "ReturnZeroDouble",
                     "System.IntPtr" or "System.UIntPtr" => "ReturnZeroPtr",
                     "System.String" => "ReturnEmptyString",
                     _ => m.ReturnType.Resolve() is { IsEnum: true } ? "ReturnZeroInt" : null,
@@ -791,8 +835,6 @@ internal static class Program
                     TypeDefinition? tdRet = m.ReturnType.Resolve();
                     if (tdRet != null && tdRet.IsValueType)
                     {
-                        m.IsPInvokeImpl = false;
-                        m.PInvokeInfo = null;
                         var vbody = new MethodBody(m) { InitLocals = true };
                         var loc = new VariableDefinition(m.ReturnType);
                         vbody.Variables.Add(loc);
@@ -801,21 +843,55 @@ internal static class Program
                         vil.Emit(OpCodes.Initobj, m.ReturnType);
                         vil.Emit(OpCodes.Ldloc, loc);
                         vil.Emit(OpCodes.Ret);
-                        m.Body = vbody;
+                        ApplyStubBody(m, vbody);
                         count++;
                     }
                     continue;
                 }
 
                 MethodReference stubRef = mod.ImportReference(RequireMethod(stubsType, stubName, 0));
-                m.IsPInvokeImpl = false;
-                m.PInvokeInfo = null;
                 var body = new MethodBody(m);
                 ILProcessor il = body.GetILProcessor();
                 il.Emit(OpCodes.Call, stubRef);
                 il.Emit(OpCodes.Ret);
-                m.Body = body;
+                ApplyStubBody(m, body);
                 count++;
+            }
+        }
+        return count;
+    }
+
+    private static void ApplyStubBody(MethodDefinition m, MethodBody body)
+    {
+        // Clear PInvokeInfo BEFORE IsPInvokeImpl: Mono.Cecil's PInvokeInfo setter re-enables PInvokeImpl.
+        m.PInvokeInfo = null;
+        m.IsPInvokeImpl = false;
+        m.ImplAttributes = MethodImplAttributes.IL | MethodImplAttributes.Managed;
+        m.Body = body;
+    }
+
+    private static int RedirectEntryAssemblyCalls(ModuleDefinition mod, TypeDefinition hooksType)
+    {
+        MethodReference getEntry = mod.ImportReference(RequireMethod(hooksType, "GetEntryAssembly", 0));
+        int count = 0;
+        foreach (TypeDefinition t in AllTypes(mod))
+        {
+            foreach (MethodDefinition m in t.Methods)
+            {
+                if (!m.HasBody) continue;
+                foreach (Instruction ins in m.Body.Instructions)
+                {
+                    if ((ins.OpCode == OpCodes.Call || ins.OpCode == OpCodes.Callvirt)
+                        && ins.Operand is MethodReference mr
+                        && mr.DeclaringType?.FullName == "System.Reflection.Assembly"
+                        && mr.Name == "GetEntryAssembly"
+                        && mr.Parameters.Count == 0)
+                    {
+                        ins.OpCode = OpCodes.Call;
+                        ins.Operand = getEntry;
+                        count++;
+                    }
+                }
             }
         }
         return count;

@@ -372,8 +372,9 @@ void tml_bridge_log_line(const char *msg) {
     if (g_log_file) {
         fprintf(g_log_file, "[tML-iOS] %s\n", msg);
         fflush(g_log_file);
+    } else {
+        fprintf(stderr, "[tML-iOS] %s\n", msg);
     }
-    fprintf(stderr, "[tML-iOS] %s\n", msg);
     pthread_mutex_unlock(&g_log_lock);
 }
 
@@ -794,7 +795,7 @@ static int tml_sdl_main(int argc, char *argv[]) {
 
         int jitEnabled = tml_detect_jit(g_dotnet_dir);
         {
-            char msg[256];
+            char msg[2048];
             snprintf(msg, sizeof(msg), "Booting tModLoader-iOS (bundle=%s, docs=%s, jit=%d, status=%s)",
                      g_bundle_dir, g_docs_dir, jitEnabled, g_jit_status_text);
             tml_bridge_log_line(msg);
@@ -829,10 +830,11 @@ static int tml_sdl_main(int argc, char *argv[]) {
         BOOL hasIcu = [fm fileExistsAtPath:icuPath];
         if (!hasIcu) {
             setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1", 1);
+            setenv("DOTNET_SYSTEM_GLOBALIZATION_PREDEFINED_CULTURES_ONLY", "0", 1);
         }
 
-        const char *keys[7];
-        const char *vals[7];
+        const char *keys[10];
+        const char *vals[10];
         int propCount = 0;
 
         keys[propCount] = "RUNTIME_IDENTIFIER";           vals[propCount++] = "ios-arm64";
@@ -843,6 +845,10 @@ static int tml_sdl_main(int argc, char *argv[]) {
         keys[propCount] = "PINVOKE_OVERRIDE";             vals[propCount++] = pinvokePtrStr;
         if (hasIcu) {
             keys[propCount] = "ICU_DAT_FILE_PATH";        vals[propCount++] = icuPath.UTF8String;
+        } else {
+            // Allow GameCulture / CultureInfo("en-US", "zh-Hans", ...) construction without ICU data
+            keys[propCount] = "System.Globalization.Invariant";             vals[propCount++] = "true";
+            keys[propCount] = "System.Globalization.PredefinedCulturesOnly"; vals[propCount++] = "false";
         }
 
         mono_set_signal_chaining(1);

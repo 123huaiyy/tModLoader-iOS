@@ -34,6 +34,7 @@ public static class TmlRuntimeHooks
     private static extern void NativeReportFatalError([MarshalAs(UnmanagedType.LPUTF8Str)] string message);
 
     private static float currentProgress;
+    private static Assembly? entryAssembly;
     public static bool StartupCompleted { get; private set; }
     public static bool IsJitEnabled
     {
@@ -247,6 +248,23 @@ public static class TmlRuntimeHooks
     {
         ModControlStore.EnsureDirectories();
         return ModControlStore.LogArchiveDir;
+    }
+
+    public static void SetEntryAssembly(Assembly? assembly)
+        => entryAssembly = assembly;
+
+    public static Assembly GetEntryAssembly()
+        => entryAssembly ?? Assembly.GetEntryAssembly() ?? Assembly.GetExecutingAssembly();
+
+    public static void LogFatalException(string? message, Exception? exception)
+    {
+        string text = exception == null
+            ? (string.IsNullOrWhiteSpace(message) ? "Unknown fatal tModLoader error" : message)
+            : (string.IsNullOrWhiteSpace(message) ? exception.ToString() : $"{message}\n{exception}");
+        Console.Error.WriteLine($"[TMLMono.FatalException] {text}");
+        Console.Error.Flush();
+        Console.Out.Flush();
+        ModControlStore.FlushReport();
     }
 
     public static void ReportFatalError(string? message)

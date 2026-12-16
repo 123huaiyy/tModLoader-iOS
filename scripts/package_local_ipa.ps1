@@ -139,7 +139,7 @@ try {
         $plist = Get-Content $plistPath -Raw -Encoding UTF8
         if ($plist -notmatch "CFBundleIconFiles") {
             $iconBlock = "`n    <key>CFBundleIconFiles</key>`n    <array>`n        <string>AppIcon60x60</string>`n    </array>"
-            $plist = $plist -replace "</dict>", "$iconBlock`n</dict>"
+            $plist = $plist -replace '(?s)(.*)</dict>', "`$1$iconBlock`n</dict>"
             [System.IO.File]::WriteAllText($plistPath, $plist, (New-Object System.Text.UTF8Encoding($false)))
         }
     }

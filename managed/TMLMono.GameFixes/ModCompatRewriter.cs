@@ -167,9 +167,6 @@ public static class ModCompatRewriter
             {
                 foreach (MethodDefinition m in t.Methods)
                 {
-                    if (!m.HasBody)
-                        continue;
-
                     if (stubbedPInvokeMethods.TryGetValue(m, out MethodReference? selfStub))
                     {
                         ReplaceBodyWithStub(m, selfStub);
@@ -177,6 +174,9 @@ public static class ModCompatRewriter
                         edits++;
                         continue;
                     }
+
+                    if (!m.HasBody)
+                        continue;
 
                     bool changed = false;
                     var body = m.Body;
@@ -342,6 +342,8 @@ public static class ModCompatRewriter
             "System.Boolean" => "ReturnFalseBool",
             "System.Int32" or "System.UInt32" or "System.Int16" or "System.UInt16" or "System.Byte" or "System.SByte" => "ReturnZeroInt",
             "System.Int64" or "System.UInt64" => "ReturnZeroLong",
+            "System.Single" => "ReturnZeroFloat",
+            "System.Double" => "ReturnZeroDouble",
             "System.IntPtr" or "System.UIntPtr" => "ReturnZeroPtr",
             "System.String" => "ReturnEmptyString",
             _ => null,
@@ -361,8 +363,10 @@ public static class ModCompatRewriter
 
     private static void ReplaceBodyWithStub(MethodDefinition method, MethodReference stub)
     {
-        method.IsPInvokeImpl = false;
+        // Clear PInvokeInfo BEFORE IsPInvokeImpl: Mono.Cecil's PInvokeInfo setter re-enables PInvokeImpl!
         method.PInvokeInfo = null;
+        method.IsPInvokeImpl = false;
+        method.ImplAttributes = MethodImplAttributes.IL | MethodImplAttributes.Managed;
         var body = new MethodBody(method);
         ILProcessor il = body.GetILProcessor();
         il.Emit(OpCodes.Call, stub);
