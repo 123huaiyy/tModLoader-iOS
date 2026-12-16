@@ -1,0 +1,11 @@
+work/
+out/
+dist/
+bin/
+obj/
+*.ipa
+*.zip
+*.tar.gz
+*.tmod
+.vs/
+.DS_Store

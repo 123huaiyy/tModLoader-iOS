@@ -1,0 +1,824 @@
+// Build-time & local-packaging Mono.Cecil patcher for tModLoader (1.4.4.9 / v2026.10.3.1) on iOS.
+// Usage:
+//   TMLMono.Patcher patch-all <tmlDir> <TMLMono.GameFixes.dll> <outDotnetDir>
+
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+using Mono.Cecil.Rocks;
+using MethodBody = Mono.Cecil.Cil.MethodBody;
+
+namespace TMLMono.Patcher;
+
+internal static class Program
+{
+    private static int Main(string[] args)
+    {
+        if (args.Length == 4 && args[0] == "patch-all")
+        {
+            return PatchAll(args[1], args[2], args[3]);
+        }
+
+        Console.Error.WriteLine("Usage: TMLMono.Patcher patch-all <tmlExtractedDir> <TMLMono.GameFixes.dll> <outDotnetDir>");
+        return 2;
+    }
+
+    private static int PatchAll(string tmlDir, string fixesPath, string outDir)
+    {
+        if (!Directory.Exists(tmlDir))
+            throw new DirectoryNotFoundException($"tModLoader dir not found: {tmlDir}");
+        if (!File.Exists(fixesPath))
+            throw new FileNotFoundException("TMLMono.GameFixes.dll not found", fixesPath);
+
+        Directory.CreateDirectory(outDir);
+
+        using var resolver = new TolerantResolver();
+        resolver.AddSearchDirectory(tmlDir);
+        resolver.AddSearchDirectory(Path.GetDirectoryName(Path.GetFullPath(fixesPath))!);
+        string libsDir = Path.Combine(tmlDir, "Libraries");
+        if (Directory.Exists(libsDir))
+        {
+            foreach (string sub in Directory.EnumerateDirectories(libsDir, "*", SearchOption.AllDirectories))
+                resolver.AddSearchDirectory(sub);
+        }
+
+        using var fixesAsm = AssemblyDefinition.ReadAssembly(fixesPath, new ReaderParameters { AssemblyResolver = resolver, InMemory = true });
+        ModuleDefinition fixesMod = fixesAsm.MainModule;
+
+        string mmCoreSrc = FindLib(tmlDir, "MonoMod.Core.dll");
+        string relogicSrc = FindLib(tmlDir, "ReLogic.dll");
+        string fnaSrc = FindLib(tmlDir, "FNA.dll");
+        string swSrc = FindLib(tmlDir, "Steamworks.NET.dll");
+        string tmlSrc = Path.Combine(tmlDir, "tModLoader.dll");
+
+        PatchMonoModCore(mmCoreSrc, fixesMod, Path.Combine(outDir, "MonoMod.Core.dll"), resolver);
+        PatchReLogic(relogicSrc, fixesMod, Path.Combine(outDir, "ReLogic.dll"), resolver);
+        PatchFna(fnaSrc, fixesMod, Path.Combine(outDir, "FNA.dll"), resolver);
+        PatchSteamworks(swSrc, fixesMod, Path.Combine(outDir, "Steamworks.NET.dll"), resolver);
+        PatchTModLoader(tmlSrc, fixesMod, Path.Combine(outDir, "tModLoader.dll"), resolver);
+
+        return 0;
+    }
+
+    private static string FindLib(string tmlDir, string fileName)
+    {
+        string? hit = Directory.EnumerateFiles(tmlDir, fileName, SearchOption.AllDirectories)
+            .FirstOrDefault(p => !p.Contains($"{Path.DirectorySeparatorChar}Native{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase));
+        if (hit == null)
+            throw new FileNotFoundException($"Required tModLoader library not found: {fileName}", fileName);
+        return hit;
+    }
+
+    // ---- 1. MonoMod.Core.dll: use InterpDetourFactory directly without PlatformTriple ----
+    private static void PatchMonoModCore(string srcPath, ModuleDefinition fixesMod, string dstPath, TolerantResolver resolver)
+    {
+        Console.WriteLine($"[Patcher] Patching MonoMod.Core.dll -> {dstPath}");
+        using var asm = AssemblyDefinition.ReadAssembly(srcPath, new ReaderParameters { AssemblyResolver = resolver, InMemory = true });
+        ModuleDefinition mod = asm.MainModule;
+
+        TypeDefinition factoryCtorTarget = fixesMod.GetType("TMLMono.GameFixes.InterpDetourFactory")
+            ?? throw new InvalidOperationException("InterpDetourFactory not found");
+        MethodDefinition interpFactoryCtor = factoryCtorTarget.Methods.First(m => m.Name == ".ctor" && m.Parameters.Count == 0);
+        MethodReference importedCtor = mod.ImportReference(interpFactoryCtor);
+
+        TypeDefinition dfType = mod.GetType("MonoMod.Core.DetourFactory")
+            ?? throw new InvalidOperationException("MonoMod.Core.DetourFactory not found");
+        MethodDefinition dfCctor = dfType.Methods.First(m => m.Name == ".cctor");
+        FieldDefinition defaultField = dfType.Fields.First(f => f.Name == "<Default>k__BackingField");
+        FieldDefinition currentField = dfType.Fields.First(f => f.Name == "<Current>k__BackingField");
+        FieldDefinition lockField = dfType.Fields.First(f => f.Name == "currentLock");
+        MethodReference objCtor = mod.ImportReference(typeof(object).GetConstructor(Type.EmptyTypes)!);
+
+        dfCctor.Body.Instructions.Clear();
+        dfCctor.Body.ExceptionHandlers.Clear();
+        dfCctor.Body.Variables.Clear();
+        dfCctor.Body.InitLocals = false;
+        ILProcessor il = dfCctor.Body.GetILProcessor();
+        il.Emit(OpCodes.Newobj, importedCtor);
+        il.Emit(OpCodes.Dup);
+        il.Emit(OpCodes.Stsfld, defaultField);
+        il.Emit(OpCodes.Stsfld, currentField);
+        il.Emit(OpCodes.Newobj, objCtor);
+        il.Emit(OpCodes.Stsfld, lockField);
+        il.Emit(OpCodes.Ret);
+        Console.WriteLine("  MonoMod.Core.dll: DetourFactory..cctor -> InterpDetourFactory");
+
+        // Also guard PlatformTriple.CreateCurrentSystem() against NotImplementedException for OSKind.IOS
+        TypeDefinition? ptType = mod.GetType("MonoMod.Core.Platforms.PlatformTriple");
+        MethodDefinition? createSys = ptType?.Methods.FirstOrDefault(m => m.Name == "CreateCurrentSystem");
+        TypeDefinition? macSys = mod.GetType("MonoMod.Core.Platforms.Systems.MacOSSystem");
+        MethodDefinition? macCtor = macSys?.Methods.FirstOrDefault(m => m.Name == ".ctor" && m.Parameters.Count == 0);
+        if (createSys != null && createSys.HasBody && macCtor != null)
+        {
+            TypeReference osKindType = mod.ImportReference(
+                createSys.Body.Instructions
+                    .Select(i => i.Operand as MethodReference)
+                    .FirstOrDefault(r => r?.Name == "get_OS")?.ReturnType
+                ?? throw new InvalidOperationException("OSKind return type not found"));
+            _ = osKindType;
+            // Replace `throw NotImplementedException` inside CreateCurrentSystem with `newobj MacOSSystem; ret`
+            int patched = 0;
+            createSys.Body.SimplifyMacros();
+            var instrs = createSys.Body.Instructions.ToList();
+            for (int i = 0; i < instrs.Count; i++)
+            {
+                if (instrs[i].OpCode == OpCodes.Newobj && instrs[i].Operand is MethodReference mr
+                    && mr.DeclaringType.FullName == "System.NotImplementedException"
+                    && i + 1 < instrs.Count && instrs[i + 1].OpCode == OpCodes.Throw)
+                {
+                    instrs[i].Operand = macCtor;
+                    instrs[i + 1].OpCode = OpCodes.Ret;
+                    instrs[i + 1].Operand = null;
+                    patched++;
+                }
+            }
+            createSys.Body.OptimizeMacros();
+            Console.WriteLine($"  MonoMod.Core.dll: PlatformTriple.CreateCurrentSystem iOS fallback ({patched} site(s))");
+        }
+
+        resolver.SynthesizeMissing(mod);
+        asm.Write(dstPath);
+    }
+
+    // ---- 2. ReLogic.dll: iOS StoragePath, Clipboard, and safe desktop P/Invokes ----
+    private static void PatchReLogic(string srcPath, ModuleDefinition fixesMod, string dstPath, TolerantResolver resolver)
+    {
+        Console.WriteLine($"[Patcher] Patching ReLogic.dll -> {dstPath}");
+        using var asm = AssemblyDefinition.ReadAssembly(srcPath, new ReaderParameters { AssemblyResolver = resolver, InMemory = true });
+        ModuleDefinition mod = asm.MainModule;
+
+        TypeDefinition hooksType = RequireType(fixesMod, "TMLMono.GameFixes.TmlRuntimeHooks");
+        TypeDefinition stubsType = RequireType(fixesMod, "TMLMono.GameFixes.CompatDesktopStubs");
+        TypeDefinition storeType = RequireType(fixesMod, "TMLMono.GameFixes.ModControlStore");
+
+        MethodReference getDocs = mod.ImportReference(RequireMethod(storeType, "get_DocumentsDir", 0));
+        foreach (string ns in new[] { "ReLogic.OS.Linux.PathService", "ReLogic.OS.OSX.PathService" })
+        {
+            TypeDefinition? ps = mod.GetType(ns);
+            MethodDefinition? getStorage = ps?.Methods.FirstOrDefault(m => m.Name == "GetStoragePath" && m.Parameters.Count == 0);
+            if (getStorage != null && getStorage.HasBody)
+            {
+                ClearAndEmitReturn(getStorage, getDocs);
+                Console.WriteLine($"  ReLogic.dll: {ns}.GetStoragePath -> DocumentsDir");
+            }
+        }
+
+        MethodReference getClip = mod.ImportReference(RequireMethod(stubsType, "GetClipboardText", 0));
+        MethodReference setClip = mod.ImportReference(RequireMethod(stubsType, "SetClipboardText", 1));
+        foreach (string ns in new[] { "ReLogic.OS.Linux.Clipboard", "ReLogic.OS.OSX.Clipboard" })
+        {
+            TypeDefinition? cb = mod.GetType(ns);
+            MethodDefinition? gc = cb?.Methods.FirstOrDefault(m => m.Name == "GetClipboard" && m.Parameters.Count == 0);
+            if (gc != null && gc.HasBody)
+            {
+                ClearAndEmitReturn(gc, getClip);
+                Console.WriteLine($"  ReLogic.dll: {ns}.GetClipboard -> UIPasteboard");
+            }
+            MethodDefinition? sc = cb?.Methods.FirstOrDefault(m => m.Name == "SetClipboard" && m.Parameters.Count == 1);
+            if (sc != null && sc.HasBody)
+            {
+                var body = sc.Body;
+                body.Instructions.Clear();
+                body.ExceptionHandlers.Clear();
+                body.Variables.Clear();
+                body.InitLocals = false;
+                ILProcessor il = body.GetILProcessor();
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Call, setClip);
+                il.Emit(OpCodes.Ret);
+                Console.WriteLine($"  ReLogic.dll: {ns}.SetClipboard -> UIPasteboard");
+            }
+        }
+
+        int pInvokes = StubDesktopPInvokes(mod, stubsType, extraModules: new[] { "Foundation" });
+        Console.WriteLine($"  ReLogic.dll: stubbed {pInvokes} desktop/OSX P/Invokes");
+
+        resolver.SynthesizeMissing(mod);
+        asm.Write(dstPath);
+    }
+
+    // ---- 3. FNA.dll: iOS SDL/GLES3 stability ----
+    private static void PatchFna(string srcPath, ModuleDefinition fixesMod, string dstPath, TolerantResolver resolver)
+    {
+        Console.WriteLine($"[Patcher] Patching FNA.dll -> {dstPath}");
+        using var asm = AssemblyDefinition.ReadAssembly(srcPath, new ReaderParameters { AssemblyResolver = resolver, InMemory = true });
+        ModuleDefinition mod = asm.MainModule;
+
+        // Guard SDL2_FNAPlatform.ShowRuntimeError so errors always appear in console/bridge.log cleanly
+        TypeDefinition? platType = mod.GetType("Microsoft.Xna.Framework.SDL2_FNAPlatform");
+        MethodDefinition? showErr = platType?.Methods.FirstOrDefault(m => m.Name == "ShowRuntimeError" && m.Parameters.Count == 2);
+        if (showErr != null && showErr.HasBody)
+        {
+            MethodReference writeLine2 = mod.ImportReference(typeof(Console).GetMethod("WriteLine", new[] { typeof(string), typeof(object), typeof(object) })!);
+            showErr.Body.SimplifyMacros();
+            ILProcessor il = showErr.Body.GetILProcessor();
+            Instruction first = showErr.Body.Instructions[0];
+            il.InsertBefore(first, il.Create(OpCodes.Ldstr, "[FNA RuntimeError] {0}: {1}"));
+            il.InsertBefore(first, il.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(first, il.Create(OpCodes.Ldarg_1));
+            il.InsertBefore(first, il.Create(OpCodes.Call, writeLine2));
+            showErr.Body.OptimizeMacros();
+            Console.WriteLine("  FNA.dll: SDL2_FNAPlatform.ShowRuntimeError logs to stdout");
+        }
+
+        // Stub emscripten_* P/Invokes if present so static analysis stays clean
+        TypeDefinition stubsType = RequireType(fixesMod, "TMLMono.GameFixes.CompatDesktopStubs");
+        int pInvokes = StubDesktopPInvokes(mod, stubsType, extraModules: new[] { "__Native" });
+        Console.WriteLine($"  FNA.dll: stubbed {pInvokes} non-iOS P/Invokes");
+
+        resolver.SynthesizeMissing(mod);
+        asm.Write(dstPath);
+    }
+
+    // ---- 3b. Steamworks.NET.dll: stub native steam_api P/Invokes cleanly for iOS ----
+    private static void PatchSteamworks(string srcPath, ModuleDefinition fixesMod, string dstPath, TolerantResolver resolver)
+    {
+        Console.WriteLine($"[Patcher] Patching Steamworks.NET.dll -> {dstPath}");
+        using var asm = AssemblyDefinition.ReadAssembly(srcPath, new ReaderParameters { AssemblyResolver = resolver, InMemory = true });
+        ModuleDefinition mod = asm.MainModule;
+        TypeDefinition stubsType = RequireType(fixesMod, "TMLMono.GameFixes.CompatDesktopStubs");
+        int pInvokes = StubDesktopPInvokes(mod, stubsType, extraModules: new[] { "steam_api", "steam_api64", "libsteam_api", "sdkencryptedappticket" });
+        Console.WriteLine($"  Steamworks.NET.dll: stubbed {pInvokes} native Steamworks P/Invokes");
+        resolver.SynthesizeMissing(mod);
+        asm.Write(dstPath);
+    }
+
+    // ---- 4. tModLoader.dll: InstallVerifier, SavePath, Vanilla Content, ModLoadContext, Workshop, Touch/FPS ----
+    private static void PatchTModLoader(string srcPath, ModuleDefinition fixesMod, string dstPath, TolerantResolver resolver)
+    {
+        Console.WriteLine($"[Patcher] Patching tModLoader.dll -> {dstPath}");
+        using var asm = AssemblyDefinition.ReadAssembly(srcPath, new ReaderParameters { AssemblyResolver = resolver, InMemory = true });
+        ModuleDefinition mod = asm.MainModule;
+
+        TypeDefinition hooksType = RequireType(fixesMod, "TMLMono.GameFixes.TmlRuntimeHooks");
+        TypeDefinition stubsType = RequireType(fixesMod, "TMLMono.GameFixes.CompatDesktopStubs");
+        TypeDefinition touchType = RequireType(fixesMod, "TMLMono.GameFixes.MobileTouchController");
+
+        // 4.1 Terraria.MonoLaunch.get_NativePlatformDir() -> "iOS"
+        TypeDefinition monoLaunch = mod.GetType("Terraria.MonoLaunch")
+            ?? throw new InvalidOperationException("Terraria.MonoLaunch not found");
+        MethodDefinition getPlatDir = monoLaunch.Methods.First(m => m.Name == "get_NativePlatformDir");
+        ClearAndEmitReturnString(getPlatDir, "iOS");
+        Console.WriteLine("  tModLoader.dll: MonoLaunch.NativePlatformDir -> \"iOS\"");
+
+        // 4.2 Terraria.MonoLaunch.ResolveNativeLibrary -> TmlRuntimeHooks.ResolveNativeLibrary
+        MethodDefinition resolveNative = monoLaunch.Methods.First(m => m.Name == "ResolveNativeLibrary" && m.Parameters.Count == 2);
+        MethodReference hookResolveNative = mod.ImportReference(RequireMethod(hooksType, "ResolveNativeLibrary", 2));
+        {
+            var body = resolveNative.Body;
+            body.Instructions.Clear();
+            body.ExceptionHandlers.Clear();
+            body.Variables.Clear();
+            body.InitLocals = false;
+            ILProcessor il = body.GetILProcessor();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Call, hookResolveNative);
+            il.Emit(OpCodes.Ret);
+            Console.WriteLine("  tModLoader.dll: MonoLaunch.ResolveNativeLibrary -> TmlRuntimeHooks.ResolveNativeLibrary");
+        }
+
+        // 4.3 InstallVerifier.Startup -> set DistributionPlatform = GoG (2) and vanillaExePath = <AppBundle>/Vanilla/Terraria.exe
+        //     so SocialAPI defaults cleanly to SocialMode.None (no desktop SteamIPC crash) and InitTMLContentManager reads <AppBundle>/Vanilla/Content!
+        TypeDefinition installVerifier = mod.GetType("Terraria.ModLoader.Engine.InstallVerifier")
+            ?? throw new InvalidOperationException("InstallVerifier not found");
+        MethodDefinition ivStartup = installVerifier.Methods.First(m => m.Name == "Startup" && m.Parameters.Count == 0);
+        FieldDefinition distPlatField = installVerifier.Fields.First(f => f.Name == "DistributionPlatform");
+        FieldDefinition vanillaExeField = installVerifier.Fields.First(f => f.Name == "vanillaExePath");
+        MethodReference getVanillaDir = mod.ImportReference(RequireMethod(hooksType, "GetVanillaInstallDir", 0));
+        MethodReference pathCombine3 = mod.ImportReference(typeof(Path).GetMethod("Combine", new[] { typeof(string), typeof(string), typeof(string) })!);
+        {
+            var body = ivStartup.Body;
+            body.Instructions.Clear();
+            body.ExceptionHandlers.Clear();
+            body.Variables.Clear();
+            body.InitLocals = false;
+            ILProcessor il = body.GetILProcessor();
+            il.Emit(OpCodes.Ldc_I4_2); // DistributionPlatform.GoG
+            il.Emit(OpCodes.Stsfld, distPlatField);
+            il.Emit(OpCodes.Call, getVanillaDir);
+            il.Emit(OpCodes.Ldstr, "Vanilla");
+            il.Emit(OpCodes.Ldstr, "Terraria.exe");
+            il.Emit(OpCodes.Call, pathCombine3);
+            il.Emit(OpCodes.Stsfld, vanillaExeField);
+            il.Emit(OpCodes.Ret);
+            Console.WriteLine("  tModLoader.dll: InstallVerifier.Startup -> GoG mode pointing to <AppBundle>/Vanilla/Terraria.exe");
+        }
+
+        // 4.3b SteamedWraps.Initialize & CoreSocialModule.Initialize -> safe offline iOS stubs (Steam Workshop handled by SwiftSteam)
+        TypeDefinition? swrapsType = mod.GetType("Terraria.Social.Steam.SteamedWraps");
+        MethodDefinition? swInit = swrapsType?.Methods.FirstOrDefault(m => m.Name == "Initialize" && m.Parameters.Count == 0);
+        MethodDefinition? initModTags = swrapsType?.Methods.FirstOrDefault(m => m.Name == "InitializeModTags" && m.Parameters.Count == 0);
+        MethodDefinition? setSteamAvail = swrapsType?.Methods.FirstOrDefault(m => m.Name == "set_SteamAvailable" && m.Parameters.Count == 1);
+        MethodDefinition? setSteamClient = swrapsType?.Methods.FirstOrDefault(m => m.Name == "set_SteamClient" && m.Parameters.Count == 1);
+        if (swInit != null && initModTags != null && setSteamAvail != null && setSteamClient != null)
+        {
+            var body = swInit.Body;
+            body.Instructions.Clear();
+            body.ExceptionHandlers.Clear();
+            body.Variables.Clear();
+            body.InitLocals = false;
+            ILProcessor il = body.GetILProcessor();
+            il.Emit(OpCodes.Call, initModTags);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Call, setSteamAvail);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Call, setSteamClient);
+            il.Emit(OpCodes.Ret);
+            Console.WriteLine("  tModLoader.dll: SteamedWraps.Initialize -> safe iOS mode (SwiftSteam active)");
+        }
+
+        TypeDefinition? coreSocial = mod.GetType("Terraria.Social.Steam.CoreSocialModule");
+        MethodDefinition? csInit = coreSocial?.Methods.FirstOrDefault(m => m.Name == "Initialize" && m.Parameters.Count == 0);
+        if (csInit != null && csInit.HasBody)
+        {
+            MakeVoidNoOp(csInit);
+            Console.WriteLine("  tModLoader.dll: CoreSocialModule.Initialize -> no-op");
+        }
+
+        // 4.4 Steam.GetSteamTerrariaInstallDir -> Path.Combine(TmlRuntimeHooks.GetVanillaInstallDir(), "Vanilla")
+        //     so Vanilla/Content holds 1.4.6.2 Content and ./Content holds tModLoader's override Content!
+        TypeDefinition steamEngine = mod.GetType("Terraria.ModLoader.Engine.Steam")
+            ?? throw new InvalidOperationException("Terraria.ModLoader.Engine.Steam not found");
+        MethodDefinition getSteamDir = steamEngine.Methods.First(m => m.Name == "GetSteamTerrariaInstallDir" && m.Parameters.Count == 0);
+        MethodReference pathCombine2 = mod.ImportReference(typeof(Path).GetMethod("Combine", new[] { typeof(string), typeof(string) })!);
+        {
+            var body = getSteamDir.Body;
+            body.Instructions.Clear();
+            body.ExceptionHandlers.Clear();
+            body.Variables.Clear();
+            body.InitLocals = false;
+            ILProcessor il = body.GetILProcessor();
+            il.Emit(OpCodes.Call, getVanillaDir);
+            il.Emit(OpCodes.Ldstr, "Vanilla");
+            il.Emit(OpCodes.Call, pathCombine2);
+            il.Emit(OpCodes.Ret);
+            Console.WriteLine("  tModLoader.dll: Steam.GetSteamTerrariaInstallDir -> <AppBundle>/Vanilla");
+        }
+
+        // 4.5 Program.SetSavePath -> Documents/Terraria (+ SavePathShared = Documents/Terraria)
+        TypeDefinition progType = mod.GetType("Terraria.Program")
+            ?? throw new InvalidOperationException("Terraria.Program not found");
+        MethodDefinition setSavePath = progType.Methods.First(m => m.Name == "SetSavePath" && m.Parameters.Count == 0);
+        FieldDefinition savePathField = progType.Fields.First(f => f.Name == "SavePath");
+        MethodDefinition setSaveShared = progType.Methods.First(m => m.Name == "set_SavePathShared" && m.Parameters.Count == 1);
+        MethodReference getSaveRoot = mod.ImportReference(RequireMethod(hooksType, "GetSaveRootDir", 0));
+        {
+            var body = setSavePath.Body;
+            body.Instructions.Clear();
+            body.ExceptionHandlers.Clear();
+            body.Variables.Clear();
+            body.InitLocals = false;
+            ILProcessor il = body.GetILProcessor();
+            il.Emit(OpCodes.Call, getSaveRoot);
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Stsfld, savePathField);
+            il.Emit(OpCodes.Call, setSaveShared);
+            il.Emit(OpCodes.Ret);
+            Console.WriteLine("  tModLoader.dll: Program.SetSavePath -> Documents/Terraria");
+        }
+
+        // 4.6 Program.ForceJITOnMethod -> skip PrepareMethod in Mono Interpreter mode
+        MethodDefinition? forceJit = progType.Methods.FirstOrDefault(m => m.Name == "ForceJITOnMethod" && m.Parameters.Count == 1);
+        FieldDefinition? thingsLoadedField = progType.Fields.FirstOrDefault(f => f.Name == "ThingsLoaded");
+        if (forceJit != null && forceJit.HasBody && thingsLoadedField != null)
+        {
+            MethodReference isInterp = mod.ImportReference(RequireMethod(hooksType, "get_IsInterpreterMode", 0));
+            MethodReference interlockedInc = mod.ImportReference(typeof(Interlocked).GetMethod("Increment", new[] { typeof(int).MakeByRefType() })!);
+            forceJit.Body.SimplifyMacros();
+            ILProcessor il = forceJit.Body.GetILProcessor();
+            Instruction origFirst = forceJit.Body.Instructions[0];
+            il.InsertBefore(origFirst, il.Create(OpCodes.Call, isInterp));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Brfalse, origFirst));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Ldsflda, thingsLoadedField));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Call, interlockedInc));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Pop));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Ret));
+            forceJit.Body.OptimizeMacros();
+            Console.WriteLine("  tModLoader.dll: Program.ForceJITOnMethod -> skipped in Interpreter mode");
+        }
+
+        // 4.7 Neutralize LoggingHooks.Init (avoids hooking CoreLib AOT methods)
+        TypeDefinition? loggingHooks = mod.GetType("Terraria.ModLoader.Engine.LoggingHooks");
+        MethodDefinition? loggingInit = loggingHooks?.Methods.FirstOrDefault(m => m.Name == "Init" && m.Parameters.Count == 0);
+        if (loggingInit != null && loggingInit.HasBody)
+        {
+            MakeVoidNoOp(loggingInit);
+            Console.WriteLine("  tModLoader.dll: LoggingHooks.Init -> no-op");
+        }
+
+        // 4.8 AssemblyRedirects..cctor: remove Hook(AssemblyLoadContext.ValidateAssemblyNameWithSimpleName)
+        TypeDefinition? asmRedirects = mod.GetType("Terraria.ModLoader.Core.AssemblyManager/AssemblyRedirects");
+        MethodDefinition? arCctor = asmRedirects?.Methods.FirstOrDefault(m => m.Name == ".cctor");
+        FieldDefinition? arHookField = asmRedirects?.Fields.FirstOrDefault(f => f.Name == "_hook");
+        if (arCctor != null && arCctor.HasBody && arHookField != null)
+        {
+            var instrs = arCctor.Body.Instructions;
+            int stIdx = -1;
+            for (int i = 0; i < instrs.Count; i++)
+            {
+                if (instrs[i].OpCode == OpCodes.Stsfld && instrs[i].Operand is FieldReference fr && fr.Name == "_hook")
+                {
+                    stIdx = i;
+                    break;
+                }
+            }
+            if (stIdx > 0)
+            {
+                // Find the preceding stsfld _redirects so we keep dictionary init and skip hook construction.
+                int dictStoreIdx = -1;
+                for (int i = stIdx - 1; i >= 0; i--)
+                {
+                    if (instrs[i].OpCode == OpCodes.Stsfld && instrs[i].Operand is FieldReference fr && fr.Name == "_redirects")
+                    {
+                        dictStoreIdx = i;
+                        break;
+                    }
+                }
+                if (dictStoreIdx >= 0)
+                {
+                    while (instrs.Count > dictStoreIdx + 1)
+                        instrs.RemoveAt(dictStoreIdx + 1);
+                    instrs.Add(Instruction.Create(OpCodes.Ret));
+                    Console.WriteLine("  tModLoader.dll: AssemblyRedirects..cctor -> removed CoreLib ALC hook");
+                }
+            }
+        }
+
+        // 4.9 AssemblyManager.ModLoadContext.LoadAssembly(byte[], byte[]) -> TmlRuntimeHooks.LoadModAssemblyFromBytes
+        TypeDefinition modLoadCtx = mod.GetType("Terraria.ModLoader.Core.AssemblyManager/ModLoadContext")
+            ?? throw new InvalidOperationException("AssemblyManager.ModLoadContext not found");
+        MethodDefinition loadModAsm = modLoadCtx.Methods.First(m => m.Name == "LoadAssembly" && m.Parameters.Count == 2);
+        MethodReference getAlcName = mod.ImportReference(typeof(System.Runtime.Loader.AssemblyLoadContext).GetProperty("Name")!.GetMethod!);
+        MethodReference hookLoadModBytes = mod.ImportReference(RequireMethod(hooksType, "LoadModAssemblyFromBytes", 5));
+        {
+            loadModAsm.Body.SimplifyMacros();
+            ILProcessor il = loadModAsm.Body.GetILProcessor();
+            bool replaced = false;
+            foreach (Instruction ins in loadModAsm.Body.Instructions.ToList())
+            {
+                if (ins.OpCode == OpCodes.Call && ins.Operand is MethodReference mr
+                    && mr.DeclaringType.FullName == "System.Runtime.Loader.AssemblyLoadContext"
+                    && mr.Name == "LoadFromStream" && mr.Parameters.Count == 2)
+                {
+                    // Stack currently has: this (alc), loc0 (codeStream), loc1 (pdbStream)
+                    // Replace with: LoadModAssemblyFromBytes(this, this.Name, this.Name + ".dll", arg1 (code), arg2 (pdb))
+                    il.InsertBefore(ins, il.Create(OpCodes.Pop)); // pop pdbStream
+                    il.InsertBefore(ins, il.Create(OpCodes.Pop)); // pop codeStream
+                    il.InsertBefore(ins, il.Create(OpCodes.Ldarg_0));
+                    il.InsertBefore(ins, il.Create(OpCodes.Callvirt, getAlcName));
+                    il.InsertBefore(ins, il.Create(OpCodes.Dup));
+                    il.InsertBefore(ins, il.Create(OpCodes.Ldarg_1)); // byte[] code
+                    il.InsertBefore(ins, il.Create(OpCodes.Ldarg_2)); // byte[] pdb
+                    ins.Operand = hookLoadModBytes;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced)
+                throw new InvalidOperationException("LoadFromStream(2) not found in ModLoadContext.LoadAssembly");
+            loadModAsm.Body.OptimizeMacros();
+            Console.WriteLine("  tModLoader.dll: ModLoadContext.LoadAssembly -> TmlRuntimeHooks.LoadModAssemblyFromBytes");
+        }
+
+        // 4.10 WorkshopHelper.UGCBased.Downloader.GetListOfSubscribedItemsPaths() -> append SwiftSteam Workshop 1281930 dirs
+        TypeDefinition? wsDownloader = mod.GetType("Terraria.Social.Steam.WorkshopHelper/UGCBased/Downloader");
+        MethodDefinition? getSubscribedPaths = wsDownloader?.Methods.FirstOrDefault(m => m.Name == "GetListOfSubscribedItemsPaths" && m.Parameters.Count == 0);
+        MethodDefinition? wsRefresh = wsDownloader?.Methods.FirstOrDefault(m => m.Name == "Refresh" && m.Parameters.Count == 1);
+        if (getSubscribedPaths != null && getSubscribedPaths.HasBody)
+        {
+            MethodReference getExtraDirs = mod.ImportReference(RequireMethod(hooksType, "GetWorkshopModItemDirs", 0));
+            MethodReference addRange = mod.ImportReference(typeof(List<string>).GetMethod("AddRange", new[] { typeof(IEnumerable<string>) })!);
+            getSubscribedPaths.Body.SimplifyMacros();
+            ILProcessor il = getSubscribedPaths.Body.GetILProcessor();
+            foreach (Instruction ret in getSubscribedPaths.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList())
+            {
+                // Stack top is List<string>; duplicate, AddRange(GetWorkshopModItemDirs()), then return list.
+                il.InsertBefore(ret, il.Create(OpCodes.Dup));
+                il.InsertBefore(ret, il.Create(OpCodes.Call, getExtraDirs));
+                il.InsertBefore(ret, il.Create(OpCodes.Callvirt, addRange));
+            }
+            getSubscribedPaths.Body.OptimizeMacros();
+            Console.WriteLine("  tModLoader.dll: Workshop Downloader.GetListOfSubscribedItemsPaths -> includes SwiftSteam 1281930 dirs");
+        }
+
+        // Also ensure Downloader.Refresh adds folders containing *.tmod even if workshop.json is absent!
+        // Mutate the ret instruction in-place so all branch targets & EH regions stay valid.
+        if (wsRefresh != null && wsRefresh.HasBody)
+        {
+            MethodReference getModPaths = wsDownloader!.Methods.First(m => m.Name == "get_ModPaths");
+            MethodReference appendWs = mod.ImportReference(RequireMethod(hooksType, "AppendWorkshopModPaths", 1));
+            wsRefresh.Body.SimplifyMacros();
+            ILProcessor il = wsRefresh.Body.GetILProcessor();
+            foreach (Instruction ret in wsRefresh.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList())
+            {
+                // Keep result bool on stack, push ModPaths, call AppendWorkshopModPaths(ModPaths), then return bool!
+                ret.OpCode = OpCodes.Ldarg_0;
+                Instruction c1 = il.Create(OpCodes.Call, getModPaths);
+                Instruction c2 = il.Create(OpCodes.Call, appendWs);
+                Instruction r2 = il.Create(OpCodes.Ret);
+                il.InsertAfter(ret, c1);
+                il.InsertAfter(c1, c2);
+                il.InsertAfter(c2, r2);
+            }
+            wsRefresh.Body.OptimizeMacros();
+            Console.WriteLine("  tModLoader.dll: Workshop Downloader.Refresh -> TmlRuntimeHooks.AppendWorkshopModPaths");
+        }
+
+        // 4.11 Main.Update & Main.Draw -> MobileTouchController + NotifyGameLoopStarted
+        TypeDefinition mainType = mod.GetType("Terraria.Main")
+            ?? throw new InvalidOperationException("Terraria.Main not found");
+        FieldDefinition gameMenuField = mainType.Fields.First(f => f.Name == "gameMenu");
+        MethodDefinition mainUpdate = mainType.Methods.First(m => m.Name == "Update" && m.Parameters.Count == 1);
+        MethodDefinition mainDraw = mainType.Methods.First(m => m.Name == "Draw" && m.Parameters.Count == 1);
+        MethodReference onBeforeUpdate = mod.ImportReference(RequireMethod(touchType, "OnBeforeGameUpdate", 1));
+        MethodReference onAfterDraw = mod.ImportReference(RequireMethod(touchType, "OnAfterGameDraw", 0));
+        MethodReference notifyStarted = mod.ImportReference(RequireMethod(hooksType, "NotifyGameLoopStarted", 0));
+
+        {
+            mainUpdate.Body.SimplifyMacros();
+            ILProcessor il = mainUpdate.Body.GetILProcessor();
+            Instruction first = mainUpdate.Body.Instructions[0];
+            il.InsertBefore(first, il.Create(OpCodes.Call, notifyStarted));
+            il.InsertBefore(first, il.Create(OpCodes.Ldsfld, gameMenuField));
+            il.InsertBefore(first, il.Create(OpCodes.Call, onBeforeUpdate));
+            mainUpdate.Body.OptimizeMacros();
+
+            mainDraw.Body.SimplifyMacros();
+            il = mainDraw.Body.GetILProcessor();
+            foreach (Instruction ret in mainDraw.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList())
+                il.InsertBefore(ret, il.Create(OpCodes.Call, onAfterDraw));
+            mainDraw.Body.OptimizeMacros();
+            Console.WriteLine("  tModLoader.dll: Main.Update/Draw -> MobileTouchController + NotifyGameLoopStarted");
+        }
+
+        // 4.12 UIModBrowser.OnActivate -> open native SwiftUI Steam Workshop sheet
+        TypeDefinition? modBrowser = mod.GetType("Terraria.ModLoader.UI.ModBrowser.UIModBrowser");
+        MethodDefinition? mbActivate = modBrowser?.Methods.FirstOrDefault(m => m.Name == "OnActivate" && m.Parameters.Count == 0);
+        if (mbActivate != null && mbActivate.HasBody)
+        {
+            MethodReference openWs = mod.ImportReference(RequireMethod(hooksType, "OpenNativeWorkshop", 0));
+            mbActivate.Body.SimplifyMacros();
+            ILProcessor il = mbActivate.Body.GetILProcessor();
+            il.InsertBefore(mbActivate.Body.Instructions[0], il.Create(OpCodes.Call, openWs));
+            mbActivate.Body.OptimizeMacros();
+            Console.WriteLine("  tModLoader.dll: UIModBrowser.OnActivate -> opens SwiftUI Steam Workshop");
+        }
+
+        // 4.13 Guard Console.*, Process.Start, and desktop P/Invokes across tModLoader.dll
+        int consCount = PatchConsoleCalls(mod, stubsType);
+        int procCount = PatchProcessStartCalls(mod, stubsType);
+        int pinvokeCount = StubDesktopPInvokes(mod, stubsType, extraModules: new[] { "libc" });
+        Console.WriteLine($"  tModLoader.dll: Console guards={consCount}, Process.Start={procCount}, P/Invokes stubbed={pinvokeCount}");
+
+        resolver.SynthesizeMissing(mod);
+        asm.Write(dstPath);
+        Console.WriteLine($"[Patcher] Successfully wrote patched tModLoader.dll -> {dstPath}");
+    }
+
+    private static int PatchConsoleCalls(ModuleDefinition mod, TypeDefinition stubsType)
+    {
+        var map = new Dictionary<string, MethodReference>
+        {
+            ["set_Title"] = mod.ImportReference(RequireMethod(stubsType, "NoOpSetConsoleTitle", 1)),
+            ["get_WindowWidth"] = mod.ImportReference(RequireMethod(stubsType, "SafeGetConsoleWindowWidth", 0)),
+            ["get_BufferWidth"] = mod.ImportReference(RequireMethod(stubsType, "SafeGetConsoleWindowWidth", 0)),
+            ["get_WindowHeight"] = mod.ImportReference(RequireMethod(stubsType, "SafeGetConsoleWindowHeight", 0)),
+            ["get_BufferHeight"] = mod.ImportReference(RequireMethod(stubsType, "SafeGetConsoleWindowHeight", 0)),
+            ["ReadLine"] = mod.ImportReference(RequireMethod(stubsType, "SafeReadLine", 0)),
+            ["ReadKey0"] = mod.ImportReference(RequireMethod(stubsType, "SafeReadKey0", 0)),
+            ["ReadKey1"] = mod.ImportReference(RequireMethod(stubsType, "SafeReadKey", 1)),
+            ["get_ForegroundColor"] = mod.ImportReference(RequireMethod(stubsType, "SafeGetConsoleColor", 0)),
+            ["get_BackgroundColor"] = mod.ImportReference(RequireMethod(stubsType, "SafeGetConsoleColor", 0)),
+            ["set_ForegroundColor"] = mod.ImportReference(RequireMethod(stubsType, "NoOpSetConsoleColor", 1)),
+            ["set_BackgroundColor"] = mod.ImportReference(RequireMethod(stubsType, "NoOpSetConsoleColor", 1)),
+            ["ResetColor"] = mod.ImportReference(RequireMethod(stubsType, "NoOpResetConsoleColor", 0)),
+            ["Clear"] = mod.ImportReference(RequireMethod(stubsType, "NoOpResetConsoleColor", 0)),
+            ["Beep"] = mod.ImportReference(RequireMethod(stubsType, "NoOpResetConsoleColor", 0)),
+            ["set_CursorVisible"] = mod.ImportReference(RequireMethod(stubsType, "NoOpBool", 1)),
+        };
+
+        int count = 0;
+        foreach (TypeDefinition t in AllTypes(mod))
+        {
+            foreach (MethodDefinition m in t.Methods)
+            {
+                if (!m.HasBody) continue;
+                bool touched = false;
+                foreach (Instruction ins in m.Body.Instructions)
+                {
+                    if ((ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt) || ins.Operand is not MethodReference mr)
+                        continue;
+                    if (mr.DeclaringType?.FullName != "System.Console")
+                        continue;
+
+                    string key = mr.Name == "ReadKey" ? (mr.Parameters.Count == 0 ? "ReadKey0" : "ReadKey1") : mr.Name;
+                    if (map.TryGetValue(key, out MethodReference? target))
+                    {
+                        ins.OpCode = OpCodes.Call;
+                        ins.Operand = target;
+                        count++;
+                        touched = true;
+                    }
+                }
+                if (touched) m.Body.OptimizeMacros();
+            }
+        }
+        return count;
+    }
+
+    private static int PatchProcessStartCalls(ModuleDefinition mod, TypeDefinition stubsType)
+    {
+        MethodReference s1 = mod.ImportReference(RequireMethod(stubsType, "SafeProcessStart", 1));
+        MethodReference s2 = mod.ImportReference(RequireMethod(stubsType, "SafeProcessStartFileName", 1));
+        MethodReference s3 = mod.ImportReference(RequireMethod(stubsType, "SafeProcessStartFileNameArgs", 2));
+        int count = 0;
+        foreach (TypeDefinition t in AllTypes(mod))
+        {
+            foreach (MethodDefinition m in t.Methods)
+            {
+                if (!m.HasBody) continue;
+                foreach (Instruction ins in m.Body.Instructions)
+                {
+                    if ((ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt) || ins.Operand is not MethodReference mr)
+                        continue;
+                    if (mr.DeclaringType?.FullName != "System.Diagnostics.Process" || mr.Name != "Start")
+                        continue;
+                    if (mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.Diagnostics.ProcessStartInfo")
+                    {
+                        ins.OpCode = OpCodes.Call;
+                        ins.Operand = s1;
+                        count++;
+                    }
+                    else if (mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.String")
+                    {
+                        ins.OpCode = OpCodes.Call;
+                        ins.Operand = s2;
+                        count++;
+                    }
+                    else if (mr.Parameters.Count == 2 && mr.Parameters[0].ParameterType.FullName == "System.String" && mr.Parameters[1].ParameterType.FullName == "System.String")
+                    {
+                        ins.OpCode = OpCodes.Call;
+                        ins.Operand = s3;
+                        count++;
+                    }
+                }
+            }
+        }
+        return count;
+    }
+
+    private static int StubDesktopPInvokes(ModuleDefinition mod, TypeDefinition stubsType, string[]? extraModules = null)
+    {
+        var blocked = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "user32", "kernel32", "gdi32", "imm32", "shell32", "dbghelp", "nfd", "msvcrt",
+            "cuesdk_2015", "cuesdk.x64_2019", "logitechengineswrapper", "logitechledengineswrapper", "rzchromasdk", "rzchromasdk64",
+        };
+        if (extraModules != null)
+            foreach (string e in extraModules)
+                blocked.Add(e);
+
+        int count = 0;
+        foreach (TypeDefinition t in AllTypes(mod))
+        {
+            foreach (MethodDefinition m in t.Methods)
+            {
+                if (!m.HasPInvokeInfo || m.PInvokeInfo == null)
+                    continue;
+                string modName = Path.GetFileName(m.PInvokeInfo.Module?.Name ?? "");
+                if (modName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                    modName = modName[..^4];
+                if (!blocked.Contains(modName))
+                    continue;
+
+                // Keep libc methods except getxattr if needed; getxattr safe to stub to 0
+                if (string.Equals(modName, "libc", StringComparison.OrdinalIgnoreCase) && !m.Name.Contains("getxattr"))
+                    continue;
+
+                string? stubName = m.ReturnType.FullName switch
+                {
+                    "System.Void" => "NoOpVoid",
+                    "System.Boolean" => "ReturnFalseBool",
+                    "System.Int32" or "System.UInt32" or "System.Int16" or "System.UInt16" or "System.Byte" or "System.SByte" => "ReturnZeroInt",
+                    "System.Int64" or "System.UInt64" => "ReturnZeroLong",
+                    "System.IntPtr" or "System.UIntPtr" => "ReturnZeroPtr",
+                    "System.String" => "ReturnEmptyString",
+                    _ => m.ReturnType.Resolve() is { IsEnum: true } ? "ReturnZeroInt" : null,
+                };
+                if (stubName == null)
+                {
+                    // Value-type struct returns (e.g. CorsairProtocolDetails): zero-init local struct and return.
+                    TypeDefinition? tdRet = m.ReturnType.Resolve();
+                    if (tdRet != null && tdRet.IsValueType)
+                    {
+                        m.IsPInvokeImpl = false;
+                        m.PInvokeInfo = null;
+                        var vbody = new MethodBody(m) { InitLocals = true };
+                        var loc = new VariableDefinition(m.ReturnType);
+                        vbody.Variables.Add(loc);
+                        ILProcessor vil = vbody.GetILProcessor();
+                        vil.Emit(OpCodes.Ldloca, loc);
+                        vil.Emit(OpCodes.Initobj, m.ReturnType);
+                        vil.Emit(OpCodes.Ldloc, loc);
+                        vil.Emit(OpCodes.Ret);
+                        m.Body = vbody;
+                        count++;
+                    }
+                    continue;
+                }
+
+                MethodReference stubRef = mod.ImportReference(RequireMethod(stubsType, stubName, 0));
+                m.IsPInvokeImpl = false;
+                m.PInvokeInfo = null;
+                var body = new MethodBody(m);
+                ILProcessor il = body.GetILProcessor();
+                il.Emit(OpCodes.Call, stubRef);
+                il.Emit(OpCodes.Ret);
+                m.Body = body;
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static void ClearAndEmitReturn(MethodDefinition m, MethodReference callTarget)
+    {
+        var body = m.Body;
+        body.Instructions.Clear();
+        body.ExceptionHandlers.Clear();
+        body.Variables.Clear();
+        body.InitLocals = false;
+        ILProcessor il = body.GetILProcessor();
+        il.Emit(OpCodes.Call, callTarget);
+        il.Emit(OpCodes.Ret);
+    }
+
+    private static void ClearAndEmitReturnString(MethodDefinition m, string value)
+    {
+        var body = m.Body;
+        body.Instructions.Clear();
+        body.ExceptionHandlers.Clear();
+        body.Variables.Clear();
+        body.InitLocals = false;
+        ILProcessor il = body.GetILProcessor();
+        il.Emit(OpCodes.Ldstr, value);
+        il.Emit(OpCodes.Ret);
+    }
+
+    private static void MakeVoidNoOp(MethodDefinition m)
+    {
+        var body = m.Body;
+        body.Instructions.Clear();
+        body.ExceptionHandlers.Clear();
+        body.Variables.Clear();
+        body.InitLocals = false;
+        body.GetILProcessor().Emit(OpCodes.Ret);
+    }
+
+    private static TypeDefinition RequireType(ModuleDefinition mod, string fullName)
+        => mod.GetType(fullName) ?? throw new InvalidOperationException($"Type not found: {fullName}");
+
+    private static MethodDefinition RequireMethod(TypeDefinition type, string name, int paramCount)
+        => type.Methods.FirstOrDefault(m => m.Name == name && m.Parameters.Count == paramCount)
+           ?? throw new InvalidOperationException($"Method not found: {type.FullName}::{name}({paramCount})");
+
+    private static IEnumerable<TypeDefinition> AllTypes(ModuleDefinition mod)
+    {
+        foreach (TypeDefinition t in mod.Types)
+        {
+            yield return t;
+            foreach (TypeDefinition nt in NestedTypes(t))
+                yield return nt;
+        }
+    }
+
+    private static IEnumerable<TypeDefinition> NestedTypes(TypeDefinition parent)
+    {
+        foreach (TypeDefinition nt in parent.NestedTypes)
+        {
+            yield return nt;
+            foreach (TypeDefinition sub in NestedTypes(nt))
+                yield return sub;
+        }
+    }
+
+    private sealed class TolerantResolver : DefaultAssemblyResolver
+    {
+        private readonly List<AssemblyNameReference> unresolved = new();
+
+        public override AssemblyDefinition? Resolve(AssemblyNameReference name, ReaderParameters parameters)
+        {
+            try
+            {
+                return base.Resolve(name, parameters);
+            }
+            catch
+            {
+                unresolved.Add(name);
+                return null;
+            }
+        }
+
+        public void SynthesizeMissing(ModuleDefinition _) { }
+    }
+}

@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TmlTestTfm Condition="'$(TmlTestTfm)' == ''">net8.0</TmlTestTfm>
+    <TargetFramework>$(TmlTestTfm)</TargetFramework>
+    <AssemblyName>TMLMono.Tests</AssemblyName>
+    <RootNamespace>TMLMono.Tests</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\TMLMono.GameFixes\TMLMono.GameFixes.csproj" />
+  </ItemGroup>
+</Project>

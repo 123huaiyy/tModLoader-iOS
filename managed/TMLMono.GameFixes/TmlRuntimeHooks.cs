@@ -1,0 +1,289 @@
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Runtime.Loader;
+
+namespace TMLMono.GameFixes;
+
+/// <summary>
+/// Runtime hooks invoked by patched tModLoader.dll, ReLogic.dll, and FNA.dll on iOS.
+/// </summary>
+public static class TmlRuntimeHooks
+{
+    [DllImport("__Internal", EntryPoint = "tml_overlay_set_loading_status")]
+    private static extern void NativeSetLoadingStatus([MarshalAs(UnmanagedType.LPUTF8Str)] string status);
+
+    [DllImport("__Internal", EntryPoint = "tml_overlay_set_loading_progress_i")]
+    private static extern void NativeSetLoadingProgressI(int permille, [MarshalAs(UnmanagedType.LPUTF8Str)] string status);
+
+    [DllImport("__Internal", EntryPoint = "tml_overlay_notify_game_loop_started")]
+    private static extern void NativeNotifyGameLoopStarted();
+
+    [DllImport("__Internal", EntryPoint = "tml_overlay_open_workshop")]
+    private static extern void NativeOpenWorkshop();
+
+    [DllImport("__Internal", EntryPoint = "tml_bridge_is_jit_enabled")]
+    private static extern int NativeIsJitEnabled();
+
+    [DllImport("__Internal", EntryPoint = "tml_bridge_prompt_text_input")]
+    private static extern void NativePromptTextInput([MarshalAs(UnmanagedType.LPUTF8Str)] string title, [MarshalAs(UnmanagedType.LPUTF8Str)] string initial);
+
+    [DllImport("__Internal", EntryPoint = "tml_dlopen")]
+    private static extern IntPtr NativeTmlDlopen([MarshalAs(UnmanagedType.LPUTF8Str)] string name, int mode);
+
+    private static float currentProgress;
+    public static bool StartupCompleted { get; private set; }
+    public static bool IsJitEnabled
+    {
+        get
+        {
+            if (!OperatingSystem.IsIOS())
+                return true;
+            try { return NativeIsJitEnabled() != 0; }
+            catch { return false; }
+        }
+    }
+
+    public static bool IsInterpreterMode => OperatingSystem.IsIOS() && !IsJitEnabled;
+
+    public static void InitializeSession()
+    {
+        ModControlStore.EnsureDirectories();
+        ModCrashSentinel.CheckAndQuarantinePreviousCrash();
+        ReportLoadingProgress(0.05f, "正在初始化 tModLoader 运行时...");
+    }
+
+    public static IntPtr ResolveNativeLibrary(Assembly requestingAssembly, string libraryName)
+    {
+        if (string.IsNullOrWhiteSpace(libraryName))
+            return IntPtr.Zero;
+
+        string leaf = Path.GetFileName(libraryName);
+        if (leaf.Equals("SDL2", StringComparison.OrdinalIgnoreCase)
+            || leaf.StartsWith("SDL2.", StringComparison.OrdinalIgnoreCase)
+            || leaf.StartsWith("libSDL2", StringComparison.OrdinalIgnoreCase)
+            || leaf.Equals("FNA3D", StringComparison.OrdinalIgnoreCase)
+            || leaf.StartsWith("FNA3D.", StringComparison.OrdinalIgnoreCase)
+            || leaf.StartsWith("libFNA3D", StringComparison.OrdinalIgnoreCase)
+            || leaf.Equals("FAudio", StringComparison.OrdinalIgnoreCase)
+            || leaf.StartsWith("FAudio.", StringComparison.OrdinalIgnoreCase)
+            || leaf.StartsWith("libFAudio", StringComparison.OrdinalIgnoreCase)
+            || leaf.Contains("theorafile", StringComparison.OrdinalIgnoreCase)
+            || leaf.Contains("steam_api", StringComparison.OrdinalIgnoreCase)
+            || leaf.Equals("libcoreclr", StringComparison.OrdinalIgnoreCase)
+            || leaf.Equals("__Internal", StringComparison.OrdinalIgnoreCase))
+        {
+            if (OperatingSystem.IsIOS())
+            {
+                try
+                {
+                    IntPtr h = NativeTmlDlopen(leaf, 1);
+                    if (h != IntPtr.Zero)
+                        return h;
+                }
+                catch { }
+            }
+            return NativeLibrary.GetMainProgramHandle();
+        }
+
+        if (NativeLibrary.TryLoad(libraryName, requestingAssembly, null, out IntPtr handle))
+            return handle;
+
+        return IntPtr.Zero;
+    }
+
+    /// <summary>
+    /// Called by patched AssemblyManager.ModLoadContext.LoadAssembly(byte[] code, byte[] pdb)
+    /// to run AutoCompat IL rewriting, cache under /Documents/mods/.tmlcompat_cache/, and load
+    /// from path so Mono 9 enables IsDynamicCodeCompiled=true and C-level drift adaptation.
+    /// </summary>
+    public static Assembly LoadModAssemblyFromBytes(
+        AssemblyLoadContext alc,
+        string modName,
+        string assemblyNameHint,
+        byte[] code,
+        byte[]? pdb)
+    {
+        ArgumentNullException.ThrowIfNull(alc);
+        ArgumentNullException.ThrowIfNull(code);
+
+        string safeMod = string.IsNullOrWhiteSpace(modName) ? "Mod" : modName;
+        ModCrashSentinel.Enter(safeMod, safeMod, "IL改写与程序集加载");
+        ReportLoadingProgress(Math.Max(currentProgress, 0.25f), $"正在加载模组 · {safeMod}");
+
+        try
+        {
+            CompatRewriteResult res = ModCompatRewriter.PrepareAssemblyFromBytes(safeMod, assemblyNameHint, code);
+            ModCompatEntry entry = ModControlStore.GetOrCreateReportEntry(safeMod);
+            entry.Name = safeMod;
+            entry.Status = res.WasRewritten ? "adapted" : "native";
+            entry.DllPath = res.LoadedPath;
+            entry.UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            if (res.Actions.Count > 0)
+            {
+                entry.Actions.Clear();
+                entry.Actions.AddRange(res.Actions.Distinct());
+                entry.Summary = string.Join("；", entry.Actions);
+            }
+            else if (string.IsNullOrEmpty(entry.Summary))
+            {
+                entry.Summary = "原生兼容，无需改写";
+            }
+            if (res.Warnings.Count > 0)
+            {
+                entry.Warnings.Clear();
+                entry.Warnings.AddRange(res.Warnings.Distinct());
+            }
+            ModControlStore.FlushReport();
+
+            if (!string.IsNullOrEmpty(res.LoadedPath) && File.Exists(res.LoadedPath))
+                return alc.LoadFromAssemblyPath(res.LoadedPath);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[TMLMono] AutoCompat load fallback for {safeMod}: {ex.Message}");
+        }
+
+        using var ms = new MemoryStream(code, writable: false);
+        using var pdbStream = pdb != null && pdb.Length > 0 ? new MemoryStream(pdb, writable: false) : null;
+        return alc.LoadFromStream(ms, pdbStream);
+    }
+
+    public static void OnModStageEnter(string modName, string phase)
+    {
+        if (string.IsNullOrWhiteSpace(modName))
+            return;
+        ModCrashSentinel.Enter(modName, modName, phase);
+    }
+
+    public static void OnModStageExit()
+    {
+        ModCrashSentinel.Leave();
+    }
+
+    public static void ReportLoadingStatus(string status)
+    {
+        if (!OperatingSystem.IsIOS())
+            return;
+        try { NativeSetLoadingStatus(status ?? ""); } catch { }
+    }
+
+    public static void ReportLoadingProgress(float progress, string status)
+    {
+        if (string.IsNullOrEmpty(status))
+        {
+            currentProgress = 1.0f;
+            StartupCompleted = true;
+        }
+        else
+        {
+            float clamped = Math.Clamp(progress, 0.01f, 0.99f);
+            if (clamped > currentProgress)
+                currentProgress = clamped;
+        }
+
+        if (!OperatingSystem.IsIOS())
+            return;
+        try
+        {
+            int permille = string.IsNullOrEmpty(status)
+                ? 1000
+                : Math.Clamp((int)MathF.Round(currentProgress * 1000f), 10, 990);
+            NativeSetLoadingProgressI(permille, status ?? "");
+        }
+        catch
+        {
+            try { NativeSetLoadingStatus(status ?? ""); } catch { }
+        }
+    }
+
+    public static void NotifyGameLoopStarted()
+    {
+        StartupCompleted = true;
+        ReportLoadingStatus("");
+        ModCrashSentinel.Leave();
+        ModControlStore.FlushReport();
+        if (!OperatingSystem.IsIOS())
+            return;
+        try { NativeNotifyGameLoopStarted(); } catch { }
+    }
+
+    public static void OpenNativeWorkshop()
+    {
+        Console.WriteLine("[TMLMono] Opening native SwiftUI Steam Workshop sheet");
+        if (!OperatingSystem.IsIOS())
+            return;
+        try { NativeOpenWorkshop(); } catch { }
+    }
+
+    public static void PromptTextInput(string title, string initialText)
+    {
+        if (!OperatingSystem.IsIOS())
+            return;
+        try { NativePromptTextInput(title ?? "", initialText ?? ""); } catch { }
+    }
+
+    public static string GetSaveRootDir()
+    {
+        ModControlStore.EnsureDirectories();
+        return ModControlStore.SaveRootDir;
+    }
+
+    public static string GetVanillaInstallDir() => ModControlStore.BundleDir;
+
+    /// <summary>
+    /// Returns all workshop item directories containing .tmod files under
+    /// Documents/Terraria/tModLoader/Workshop/content/1281930 and Documents/mods.
+    /// </summary>
+    public static List<string> GetWorkshopModItemDirs()
+    {
+        var dirs = new List<string>();
+        try
+        {
+            string wsRoot = ModControlStore.WorkshopRootDir;
+            if (Directory.Exists(wsRoot))
+            {
+                foreach (string sub in Directory.EnumerateDirectories(wsRoot))
+                    dirs.Add(sub);
+            }
+
+            string sharedMods = Path.Combine(ModControlStore.DocumentsDir, "mods");
+            if (Directory.Exists(sharedMods))
+            {
+                foreach (string sub in Directory.EnumerateDirectories(sharedMods))
+                {
+                    string name = Path.GetFileName(sub);
+                    if (!name.StartsWith(".", StringComparison.Ordinal))
+                        dirs.Add(sub);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[TMLMono] GetWorkshopModItemDirs error: {ex.Message}");
+        }
+        return dirs;
+    }
+
+    public static void AppendWorkshopModPaths(List<string> modPaths)
+    {
+        if (modPaths == null)
+            return;
+        try
+        {
+            foreach (string dir in GetWorkshopModItemDirs())
+            {
+                if (modPaths.Contains(dir))
+                    continue;
+                if (Directory.Exists(dir) && Directory.EnumerateFiles(dir, "*.tmod", SearchOption.AllDirectories).Any())
+                {
+                    modPaths.Add(dir);
+                    Console.WriteLine($"[TMLMono] Registered Workshop mod path: {dir}");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[TMLMono] AppendWorkshopModPaths error: {ex.Message}");
+        }
+    }
+}
