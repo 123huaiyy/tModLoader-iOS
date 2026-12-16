@@ -259,11 +259,12 @@ done
     -framework CoreFoundation -framework CoreGraphics -framework CoreMotion -framework CoreHaptics \
     -framework GameController -framework Metal -framework QuartzCore -framework OpenGLES \
     -framework AudioToolbox -framework CoreAudio -framework AVFoundation -framework CoreBluetooth \
-    -framework Security -framework CryptoKit -framework SystemConfiguration -framework Network \
+    -framework Security -framework CryptoKit -framework SystemConfiguration -framework Network -framework GSS \
     -framework UniformTypeIdentifiers -framework CoreText -framework ImageIO -framework CoreServices \
-    -lz -lbz2 -liconv -lc++ -lresolv \
+    -lz -lbz2 -liconv -licucore -lc++ -lresolv \
     -o "$APP_BUNDLE/tModLoader"
 
+nm -gU "$APP_BUNDLE/tModLoader" | grep -E ' _(main|mono_interp_redirect_method|mono_aot_module_System_Private_CoreLib_info)$'
 codesign --force --sign - "$APP_BUNDLE/tModLoader" || true
 ls -lh "$APP_BUNDLE/tModLoader"
 echo "::endgroup::"

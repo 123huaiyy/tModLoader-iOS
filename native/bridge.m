@@ -543,6 +543,9 @@ static int tml_sdl_main(int argc, char *argv[]) {
     }
 }
 
+#ifdef main
+#undef main
+#endif
 int main(int argc, char *argv[]) {
     return SDL_UIKitRunApp(argc, argv, tml_sdl_main);
 }
