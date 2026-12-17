@@ -94,6 +94,7 @@ final class TMLOverlayState: ObservableObject {
     }
     @Published var controllerConnected: Bool = false
     @Published var isGameMenuActive: Bool = true
+    @Published var hasEnteredGameLoop: Bool = false
     @Published var hudOpacity: Double = 0.78 { didSet { saveConfig() } }
     @Published var hudScale: Double = 1.0 { didSet { saveConfig() } }
     @Published var toastMessage: String? = nil
@@ -165,6 +166,7 @@ final class TMLOverlayState: ObservableObject {
     func setLoadingProgress(_ progress: Double?, status: String) {
         let applyUpdate = {
             let wasEmpty = self.loadingStatus.isEmpty
+            let statusChanged = (self.loadingStatus != status)
             self.loadingStatus = status
             if status.isEmpty {
                 self.loadingProgress = 1.0
@@ -184,10 +186,12 @@ final class TMLOverlayState: ObservableObject {
                     self.refreshTelemetryLocked()
                 }
             }
+            if Thread.isMainThread {
+                TMLOverlayHost.shared.pumpRunLoopDuringLoading(force: status.isEmpty || statusChanged)
+            }
         }
         if Thread.isMainThread {
             applyUpdate()
-            TMLOverlayHost.shared.pumpRunLoopDuringLoading(force: status.isEmpty)
         } else {
             DispatchQueue.main.async(execute: applyUpdate)
         }
@@ -257,6 +261,14 @@ final class TMLOverlayState: ObservableObject {
         DispatchQueue.main.async { [weak self] in
             self?.refreshTelemetryLocked()
         }
+    }
+
+    func refreshLoadingElapsedAndTelemetry() {
+        guard Thread.isMainThread else { return }
+        if !loadingStatus.isEmpty {
+            loadingElapsedSeconds = max(0, Int(Date().timeIntervalSince(loadingStartDate)))
+        }
+        refreshTelemetryLocked()
     }
 
     func requestMemoryPurge() {
@@ -330,11 +342,13 @@ final class TMLOverlayHost {
     private var hudHitRects: [String: CGRect] = [:]
     private var gameLoopStarted = false
     private var lastPumpUptime: CFTimeInterval = 0
+    private var lastElapsedRefreshUptime: CFTimeInterval = 0
     private var isPumpingRunLoop = false
 
     func notifyGameLoopStarted() {
         gameLoopStarted = true
         DispatchQueue.main.async {
+            TMLOverlayState.shared.hasEnteredGameLoop = true
             self.ensureOverlayOnTop(in: nil)
         }
     }
@@ -343,12 +357,23 @@ final class TMLOverlayHost {
         guard Thread.isMainThread, !isPumpingRunLoop, overlayContainer != nil else { return }
         if !gameLoopStarted { ensureOverlayOnTop(in: nil) }
         let now = CACurrentMediaTime()
-        let minInterval: CFTimeInterval = gameLoopStarted ? 0.22 : 0.12
+        let minInterval: CFTimeInterval = gameLoopStarted ? 0.20 : 0.06
         if !force && (now - lastPumpUptime) < minInterval { return }
         lastPumpUptime = now
+        if (now - lastElapsedRefreshUptime) >= 0.45 && !TMLOverlayState.shared.loadingStatus.isEmpty {
+            lastElapsedRefreshUptime = now
+            TMLOverlayState.shared.refreshLoadingElapsedAndTelemetry()
+        }
         isPumpingRunLoop = true
         defer { isPumpingRunLoop = false }
-        CFRunLoopRunInMode(CFRunLoopMode.defaultMode, 0.002, false)
+        if force {
+            hostingController?.view.setNeedsLayout()
+            hostingController?.view.layoutIfNeeded()
+        }
+        CFRunLoopRunInMode(CFRunLoopMode.defaultMode, force ? 0.025 : 0.008, false)
+        if force {
+            CATransaction.flush()
+        }
     }
 
     func updateHudHitRects(_ rects: [String: CGRect]) {
@@ -436,6 +461,9 @@ final class TMLOverlayHost {
             self.overlayContainer = container
             self.hostingController = hc
             self.configureEaglMultitouch(in: window.rootViewController?.view ?? window)
+            if !self.gameLoopStarted {
+                self.pumpRunLoopDuringLoading(force: true)
+            }
         }
         if Thread.isMainThread {
             doAttach()
@@ -600,6 +628,11 @@ public func tml_overlay_set_loading_progress_i(_ permille: Int32, _ statusPtr: U
     let status = statusPtr.map { String(cString: $0) } ?? ""
     let ratio = Double(max(0, min(1000, permille))) / 1000.0
     TMLOverlayState.shared.setLoadingProgress(ratio, status: status)
+}
+
+@_cdecl("tml_overlay_pump_startup")
+public func tml_overlay_pump_startup() {
+    TMLOverlayHost.shared.pumpRunLoopDuringLoading(force: false)
 }
 
 @_cdecl("tml_overlay_notify_game_loop_started")

@@ -15,6 +15,9 @@ public static class TmlRuntimeHooks
     [DllImport("__Internal", EntryPoint = "tml_overlay_set_loading_progress_i")]
     private static extern void NativeSetLoadingProgressI(int permille, [MarshalAs(UnmanagedType.LPUTF8Str)] string status);
 
+    [DllImport("__Internal", EntryPoint = "tml_overlay_pump_startup")]
+    private static extern void NativePumpStartup();
+
     [DllImport("__Internal", EntryPoint = "tml_overlay_notify_game_loop_started")]
     private static extern void NativeNotifyGameLoopStarted();
 
@@ -35,6 +38,8 @@ public static class TmlRuntimeHooks
 
     private static float currentProgress;
     private static Assembly? entryAssembly;
+    private static int startupPulseCounter;
+    private static long lastStartupPumpMs;
     public static bool StartupCompleted { get; private set; }
     public static bool IsJitEnabled
     {
@@ -206,8 +211,31 @@ public static class TmlRuntimeHooks
         }
     }
 
+    public static void LogBootStage(float progress, string status)
+    {
+        int pct = Math.Clamp((int)MathF.Round(progress * 100f), 1, 99);
+        Console.WriteLine($"[TMLMono.Boot] {pct}% {status}");
+        Console.Out.Flush();
+        ReportLoadingProgress(progress, status);
+    }
+
+    public static void PulseDuringStartup()
+    {
+        if (StartupCompleted || !OperatingSystem.IsIOS())
+            return;
+        if ((++startupPulseCounter & 0x3F) != 0)
+            return;
+        long now = Environment.TickCount64;
+        if (now - lastStartupPumpMs < 80)
+            return;
+        lastStartupPumpMs = now;
+        try { NativePumpStartup(); } catch { }
+    }
+
     public static void NotifyGameLoopStarted()
     {
+        if (StartupCompleted)
+            return;
         StartupCompleted = true;
         ReportLoadingStatus("");
         ModCrashSentinel.Leave();

@@ -18,6 +18,7 @@ void tml_overlay_notify_controller_changed(int connected);
 // Startup & mod-loading status banner (pass "" to hide).
 void tml_overlay_set_loading_status(const char *status_utf8);
 void tml_overlay_set_loading_progress_i(int permille, const char *status_utf8);
+void tml_overlay_pump_startup(void);
 void tml_overlay_notify_game_loop_started(void);
 void tml_overlay_show_toast(const char *message_utf8);
 void tml_overlay_notify_menu_active(int active);

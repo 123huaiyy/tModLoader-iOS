@@ -996,10 +996,13 @@ static SDL_Window *tml_SDL_CreateWindow(const char *title, int x, int y, int w, 
     if (win) {
         UIWindow *uiWin = tml_get_uikit_window(win);
         if (uiWin) {
+            uiWin.backgroundColor = [UIColor colorWithRed:0.05 green:0.08 blue:0.14 alpha:1.0];
             [uiWin makeKeyAndVisible];
             tml_request_landscape(uiWin, 250);
             tml_overlay_attach_to_window((__bridge void *)uiWin);
+            tml_overlay_pump_startup();
             tml_bridge_dismiss_boot_window();
+            tml_overlay_pump_startup();
         }
         tml_sync_window_and_drawable(win, 0);
         tml_log("SDL_CreateWindow -> %p (%dx%d)", (void *)win, g_drawable_w, g_drawable_h);
@@ -1020,6 +1023,7 @@ static SDL_GLContext tml_SDL_GL_CreateContext(SDL_Window *window) {
             }
             tml_overlay_attach_to_window((__bridge void *)uiWin);
             tml_overlay_bring_to_front((__bridge void *)uiWin);
+            tml_overlay_pump_startup();
         }
         SDL_GL_SetSwapInterval(0); // Pacing is handled cleanly by TMLDisplayLinkPacer
         tml_ensure_display_pacer();

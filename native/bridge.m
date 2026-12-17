@@ -522,6 +522,7 @@ static const TMLNativeSym k_internal_syms[] = {
     { "tml_dlopen", (void *)&tml_dlopen },
     { "tml_overlay_notify_game_loop_started", (void *)&tml_overlay_notify_game_loop_started },
     { "tml_overlay_open_workshop", (void *)&tml_overlay_open_workshop },
+    { "tml_overlay_pump_startup", (void *)&tml_overlay_pump_startup },
     { "tml_overlay_set_loading_progress_i", (void *)&tml_overlay_set_loading_progress_i },
     { "tml_overlay_set_loading_status", (void *)&tml_overlay_set_loading_status },
     { "tml_sdl_notify_menu_active", (void *)&tml_sdl_notify_menu_active },

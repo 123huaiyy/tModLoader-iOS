@@ -33,6 +33,18 @@ struct TMLRootOverlayView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
+                if !state.hasEnteredGameLoop && !state.isEditingLayout {
+                    TMLLoadingBackdropView(
+                        status: state.loadingStatus.isEmpty ? "正在启动 tModLoader 引擎..." : state.loadingStatus,
+                        progress: state.loadingProgress,
+                        elapsedSeconds: state.loadingElapsedSeconds,
+                        memoryText: state.loadingMemoryText,
+                        memoryRatio: state.loadingMemoryRatio
+                    )
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .allowsHitTesting(false)
+                }
+
                 if state.isEditingLayout {
                     TMLLayoutEditorOverlayView(
                         state: state,
@@ -40,18 +52,20 @@ struct TMLRootOverlayView: View {
                         canvasSize: geo.size
                     )
                 } else {
-                    ForEach(visibleControls) { item in
-                        let px = CGFloat(item.normX) * geo.size.width
-                        let py = CGFloat(item.normY) * geo.size.height
-                        TMLLiveControlNode(
-                            item: item,
-                            theme: layoutStore.theme,
-                            globalScale: CGFloat(state.hudScale),
-                            layoutStore: layoutStore
-                        )
-                        .opacity(max(0.15, min(1.0, state.hudOpacity * item.opacityScale)))
-                        .tmlHudHitRegion("ctrl_\(item.id)")
-                        .position(x: px, y: py)
+                    if state.hasEnteredGameLoop {
+                        ForEach(visibleControls) { item in
+                            let px = CGFloat(item.normX) * geo.size.width
+                            let py = CGFloat(item.normY) * geo.size.height
+                            TMLLiveControlNode(
+                                item: item,
+                                theme: layoutStore.theme,
+                                globalScale: CGFloat(state.hudScale),
+                                layoutStore: layoutStore
+                            )
+                            .opacity(max(0.15, min(1.0, state.hudOpacity * item.opacityScale)))
+                            .tmlHudHitRegion("ctrl_\(item.id)")
+                            .position(x: px, y: py)
+                        }
                     }
 
                     // Right-edge floating utility bar (Hide / Gear / Live FPS & RAM pill)
@@ -118,7 +132,7 @@ struct TMLRootOverlayView: View {
                     }
                 }
 
-                if !state.loadingStatus.isEmpty {
+                if state.hasEnteredGameLoop && !state.loadingStatus.isEmpty {
                     VStack {
                         TMLLoadingStatusBanner(
                             status: state.loadingStatus,
@@ -690,7 +704,55 @@ private struct TMLLayoutEditorOverlayView: View {
     }
 }
 
-// ---- Startup Loading Progress Banner ----------------------------------------
+// ---- Startup Loading Backdrop & Progress Banner ----------------------------
+
+private struct TMLLoadingBackdropView: View {
+    let status: String
+    let progress: Double
+    let elapsedSeconds: Int
+    let memoryText: String
+    let memoryRatio: Double
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.05, green: 0.08, blue: 0.14),
+                    Color(red: 0.09, green: 0.15, blue: 0.25),
+                    Color(red: 0.05, green: 0.08, blue: 0.13)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+
+            VStack(spacing: 16) {
+                VStack(spacing: 6) {
+                    Text("Terraria · tModLoader 1.4.4.9")
+                        .font(.system(size: 24, weight: .heavy, design: .rounded))
+                        .foregroundColor(Color(red: 1.0, green: 0.90, blue: 0.56))
+                    Text("iOS ARM64 · Mono 9 解释器运行时 · OpenGL ES 3.0")
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.72))
+                }
+
+                TMLLoadingStatusBanner(
+                    status: status,
+                    progress: progress,
+                    elapsedSeconds: elapsedSeconds,
+                    memoryText: memoryText,
+                    memoryRatio: memoryRatio
+                )
+
+                Text("首次冷启动需构建图鉴、物品样本与合成配方（约 15–40 秒），点击右侧齿轮可实时查看日志与模组")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(.white.opacity(0.65))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 36)
+            }
+        }
+    }
+}
 
 private struct TMLLoadingStatusBanner: View {
     let status: String

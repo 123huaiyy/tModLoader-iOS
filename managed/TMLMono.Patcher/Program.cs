@@ -541,19 +541,63 @@ internal static class Program
             Console.WriteLine("  tModLoader.dll: Steam.SetAppId/PostInit -> no-op");
         }
 
-        // 4.5f Emit native SwiftUI banner progress milestones during cold startup
+        // 4.5f Emit native SwiftUI banner progress milestones + RunLoop yield pulses during cold startup
         {
-            MethodReference reportProg = mod.ImportReference(RequireMethod(hooksType, "ReportLoadingProgress", 2));
+            MethodReference logBootStage = mod.ImportReference(RequireMethod(hooksType, "LogBootStage", 2));
+            MethodReference pulseStartup = mod.ImportReference(RequireMethod(hooksType, "PulseDuringStartup", 0));
+
             MethodDefinition runGame = RequireMethod(progType, "RunGame", 0);
-            PrependLoadingProgress(runGame, reportProg, 0.25f, "正在初始化游戏窗口与图形驱动...");
+            PrependLoadingProgress(runGame, logBootStage, 0.25f, "正在初始化游戏窗口与图形驱动...");
 
             TypeDefinition mainTypeForProg = RequireType(mod, "Terraria.Main");
+            MethodDefinition initContent = RequireMethod(mainTypeForProg, "InitTMLContentManager", 0);
+            PrependLoadingProgress(initContent, logBootStage, 0.30f, "正在索引原版与模组 Content 资源...");
+
+            TypeDefinition? samplesType = mod.GetType("Terraria.ID.ContentSamples");
+            MethodDefinition? samplesInit = samplesType?.Methods.FirstOrDefault(m => m.Name == "Initialize" && m.Parameters.Count == 0);
+            if (samplesInit != null && samplesInit.HasBody)
+                PrependLoadingProgress(samplesInit, logBootStage, 0.34f, "正在构建 NPC / 弹幕 / 物品样本库...");
+
+            MethodDefinition? initAlmost = mainTypeForProg.Methods.FirstOrDefault(m => m.Name == "Initialize_AlmostEverything" && m.Parameters.Count == 0);
+            if (initAlmost != null && initAlmost.HasBody)
+            {
+                PrependLoadingProgress(initAlmost, logBootStage, 0.40f, "正在初始化图鉴、实体与合成配方表...");
+                InsertProgressBeforeCall(initAlmost, "Terraria.Recipe", "SetupRecipes", logBootStage, 0.45f, "正在加载原版合成配方表（首次较慢）...");
+            }
+
+            MethodDefinition? clientInit = mainTypeForProg.Methods.FirstOrDefault(m => m.Name == "ClientInitialize" && m.Parameters.Count == 0);
+            if (clientInit != null && clientInit.HasBody)
+                PrependLoadingProgress(clientInit, logBootStage, 0.48f, "正在初始化图形视口与成就配置...");
+
             MethodDefinition loadContent = RequireMethod(mainTypeForProg, "LoadContent", 0);
-            PrependLoadingProgress(loadContent, reportProg, 0.50f, "正在加载着色器与原版资源...");
+            PrependLoadingProgress(loadContent, logBootStage, 0.55f, "正在加载着色器、音频与原版资源...");
+
+            TypeDefinition? modLoaderType = mod.GetType("Terraria.ModLoader.ModLoader");
+            MethodDefinition? prepAssets = modLoaderType?.Methods.FirstOrDefault(m => m.Name == "PrepareAssets" && m.Parameters.Count == 0);
+            if (prepAssets != null && prepAssets.HasBody)
+                PrependLoadingProgress(prepAssets, logBootStage, 0.72f, "正在准备 tModLoader 模组资源系统...");
+
+            MethodDefinition? modLoad = modLoaderType?.Methods.FirstOrDefault(m => m.Name == "Load" && m.Parameters.Count == 1);
+            if (modLoad != null && modLoad.HasBody)
+                PrependLoadingProgress(modLoad, logBootStage, 0.78f, "正在扫描与加载已启用模组...");
 
             MethodDefinition postLoadInit = RequireMethod(mainTypeForProg, "PostContentLoadInitialize", 0);
-            PrependLoadingProgress(postLoadInit, reportProg, 0.85f, "正在完成模组与世界数据初始化...");
-            Console.WriteLine("  tModLoader.dll: Startup progress hooks injected");
+            PrependLoadingProgress(postLoadInit, logBootStage, 0.88f, "正在完成模组与世界数据初始化...");
+
+            // Lightweight RunLoop heartbeats inside high-iteration cold-init methods (no-op once StartupCompleted == true).
+            foreach (var (typeName, methodName, paramCount) in new[]
+            {
+                ("Terraria.Item", "SetDefaults", 1),
+                ("Terraria.Projectile", "SetDefaults", 1),
+                ("Terraria.Recipe", "AddRecipe", 0),
+            })
+            {
+                MethodDefinition? pulseTarget = mod.GetType(typeName)?.Methods.FirstOrDefault(m => m.Name == methodName && m.Parameters.Count == paramCount && m.HasBody);
+                if (pulseTarget != null)
+                    PrependVoidCall(pulseTarget, pulseStartup);
+            }
+
+            Console.WriteLine("  tModLoader.dll: Startup progress hooks & RunLoop yield pulses injected");
         }
 
         // 4.6 Program.ForceJITOnMethod -> skip PrepareMethod in Mono Interpreter mode
@@ -989,14 +1033,41 @@ internal static class Program
         body.GetILProcessor().Emit(OpCodes.Ret);
     }
 
+    private static void EmitProgressInstructions(ILProcessor il, Instruction before, MethodReference reportMethod, float progress, string status)
+    {
+        il.InsertBefore(before, il.Create(OpCodes.Ldc_R4, progress));
+        il.InsertBefore(before, il.Create(OpCodes.Ldstr, status));
+        il.InsertBefore(before, il.Create(OpCodes.Call, reportMethod));
+    }
+
     private static void PrependLoadingProgress(MethodDefinition method, MethodReference reportMethod, float progress, string status)
     {
         method.Body.SimplifyMacros();
         ILProcessor il = method.Body.GetILProcessor();
+        EmitProgressInstructions(il, method.Body.Instructions[0], reportMethod, progress, status);
+        method.Body.OptimizeMacros();
+    }
+
+    private static void PrependVoidCall(MethodDefinition method, MethodReference target)
+    {
+        method.Body.SimplifyMacros();
+        ILProcessor il = method.Body.GetILProcessor();
         Instruction first = method.Body.Instructions[0];
-        il.InsertBefore(first, il.Create(OpCodes.Ldc_R4, progress));
-        il.InsertBefore(first, il.Create(OpCodes.Ldstr, status));
-        il.InsertBefore(first, il.Create(OpCodes.Call, reportMethod));
+        il.InsertBefore(first, il.Create(OpCodes.Call, target));
+        method.Body.OptimizeMacros();
+    }
+
+    private static void InsertProgressBeforeCall(MethodDefinition method, string declaringType, string methodName, MethodReference reportMethod, float progress, string status)
+    {
+        method.Body.SimplifyMacros();
+        ILProcessor il = method.Body.GetILProcessor();
+        Instruction? callIns = method.Body.Instructions.FirstOrDefault(i =>
+            (i.OpCode == OpCodes.Call || i.OpCode == OpCodes.Callvirt)
+            && i.Operand is MethodReference mr
+            && mr.DeclaringType?.FullName == declaringType
+            && mr.Name == methodName);
+        if (callIns != null)
+            EmitProgressInstructions(il, callIns, reportMethod, progress, status);
         method.Body.OptimizeMacros();
     }
 
