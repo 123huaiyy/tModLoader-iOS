@@ -750,6 +750,8 @@ static void show_fatal_alert_and_idle(NSString *message) {
             vc.view.backgroundColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.10 alpha:1.0];
             win.rootViewController = vc;
         }
+        win.windowLevel = UIWindowLevelAlert + 1;
+        win.hidden = NO;
         [win makeKeyAndVisible];
         UIViewController *vc = win.rootViewController;
         while (vc.presentedViewController) vc = vc.presentedViewController;
@@ -764,10 +766,11 @@ static void show_fatal_alert_and_idle(NSString *message) {
         }]];
         [alert addAction:[UIAlertAction actionWithTitle:@"查看日志 / 模组管理" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
             (void)action;
+            win.windowLevel = UIWindowLevelNormal - 1;
             tml_overlay_open_mod_manager();
         }]];
         [alert addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
-        [vc presentViewController:alert animated:YES completion:nil];
+        [vc presentViewController:alert animated:NO completion:nil];
     };
 
     if ([NSThread isMainThread]) {

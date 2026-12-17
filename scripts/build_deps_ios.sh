@@ -18,6 +18,38 @@ mkdir -p "$OUT/lib" "$OUT/include/SDL2" "$OUT/include/FNA3D" "$OUT/include/FAudi
 
 echo "::group::Build SDL2 2.30.11 (iOS arm64 static)"
 git clone --quiet --depth 1 --branch release-2.30.11 https://github.com/libsdl-org/SDL.git "$WORK/sdl"
+# Allow multiple concurrent playback SDL_OpenAudioDevice calls on iOS CoreAudio
+# (FNA opens separate FAudio devices for SoundEffect and FACT AudioEngine).
+python3 - <<'PY' "$WORK/sdl/src/audio/SDL_audio.c"
+import sys
+p = sys.argv[1]
+txt = open(p, "r", encoding="utf-8").read()
+old = """    } else if ((!iscapture) && (current_audio.impl.OnlyHasDefaultOutputDevice)) {
+        if ((devname) && (SDL_strcmp(devname, DEFAULT_OUTPUT_DEVNAME) != 0)) {
+            SDL_SetError("No such device");
+            return 0;
+        }
+        devname = NULL;
+
+        SDL_LockMutex(current_audio.detectionLock);
+        for (i = 0; i < SDL_arraysize(open_devices); i++) {
+            if ((open_devices[i]) && (!open_devices[i]->iscapture)) {
+                SDL_UnlockMutex(current_audio.detectionLock);
+                SDL_SetError("Audio device already open");
+                return 0;
+            }
+        }
+        SDL_UnlockMutex(current_audio.detectionLock);"""
+new = """    } else if ((!iscapture) && (current_audio.impl.OnlyHasDefaultOutputDevice)) {
+        if ((devname) && (SDL_strcmp(devname, DEFAULT_OUTPUT_DEVNAME) != 0)) {
+            SDL_SetError("No such device");
+            return 0;
+        }
+        devname = NULL;"""
+assert old in txt, "Expected OnlyHasDefaultOutputDevice guard not found in SDL_audio.c"
+open(p, "w", encoding="utf-8").write(txt.replace(old, new, 1))
+print("Patched SDL_audio.c to allow multiple concurrent CoreAudio playback streams")
+PY
 cmake -S "$WORK/sdl" -B "$WORK/sdl-build" \
     -DCMAKE_SYSTEM_NAME=iOS \
     -DCMAKE_OSX_SYSROOT="$SDK" \

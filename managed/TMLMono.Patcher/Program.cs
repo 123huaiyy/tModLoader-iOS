@@ -497,7 +497,10 @@ internal static class Program
             Instruction? exitCall = fatalExit.Body.Instructions.FirstOrDefault(ins =>
                 ins.OpCode == OpCodes.Call && ins.Operand is MethodReference mr &&
                 mr.DeclaringType.FullName == "System.Environment" && mr.Name == "Exit");
-            Instruction anchor = exitCall?.Previous ?? fatalExit.Body.Instructions[0];
+            Instruction? msgBoxCall = fatalExit.Body.Instructions.FirstOrDefault(ins =>
+                ins.OpCode == OpCodes.Call && ins.Operand is MethodReference mr &&
+                mr.Name == "MessageBoxShow");
+            Instruction anchor = msgBoxCall?.Previous?.Previous ?? exitCall?.Previous ?? fatalExit.Body.Instructions[0];
             il.InsertBefore(anchor, il.Create(OpCodes.Ldarg_0));
             il.InsertBefore(anchor, il.Create(OpCodes.Call, reportFatal));
             fatalExit.Body.OptimizeMacros();

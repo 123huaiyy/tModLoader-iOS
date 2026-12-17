@@ -1124,6 +1124,36 @@ static const char *tml_SDL_GetDisplayName(int displayIndex) {
     return (displayIndex == 0) ? "iOS Display" : NULL;
 }
 
+static int tml_SDL_ShowSimpleMessageBox(Uint32 flags, const char *title, const char *message, SDL_Window *window) {
+    (void)flags; (void)window;
+    // Avoid SDL2's UIKit_ShowMessageBoxImpl which triggers iOS UISheetPresentationController SIGSEGV.
+    tml_log("MessageBox [%s]: %s", title ? title : "", message ? message : "");
+    return 0;
+}
+
+static int tml_SDL_ShowMessageBox(const SDL_MessageBoxData *messageboxdata, int *buttonid) {
+    // Log message and select default button cleanly without crashing UIKit presentation transitions.
+    if (messageboxdata) {
+        tml_log("MessageBox [%s]: %s",
+                messageboxdata->title ? messageboxdata->title : "",
+                messageboxdata->message ? messageboxdata->message : "");
+        if (buttonid) {
+            int def = 0;
+            for (int i = 0; i < messageboxdata->numbuttons && messageboxdata->buttons; i++) {
+                if (messageboxdata->buttons[i].flags & SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT) {
+                    def = messageboxdata->buttons[i].buttonid;
+                    break;
+                }
+                if (i == 0) def = messageboxdata->buttons[i].buttonid;
+            }
+            *buttonid = def;
+        }
+    } else if (buttonid) {
+        *buttonid = 0;
+    }
+    return 0;
+}
+
 static Uint32 tml_SDL_GetMouseState(int *x, int *y) {
     pthread_mutex_lock(&g_input_lock);
     if (x) *x = g_mouse_x;
@@ -1248,6 +1278,8 @@ static const TMLSdlShimEntry k_sdl_shims[] = {
     { "SDL_StartTextInput", (void *)tml_SDL_StartTextInput },
     { "SDL_StopTextInput", (void *)tml_SDL_StopTextInput },
     { "SDL_PollEvent", (void *)tml_SDL_PollEvent },
+    { "SDL_ShowSimpleMessageBox", (void *)tml_SDL_ShowSimpleMessageBox },
+    { "SDL_ShowMessageBox", (void *)tml_SDL_ShowMessageBox },
 };
 
 void *tml_sdl_shim_lookup(const char *symbol) {
