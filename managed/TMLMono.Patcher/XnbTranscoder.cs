@@ -60,37 +60,34 @@ internal static class XnbTranscoder
             long bytesBefore = 0;
             long bytesAfter = 0;
 
-            var threadDecoder = new ThreadLocal<Func<Stream, int, Stream, int, int>>(() =>
-            {
-                object dec = Activator.CreateInstance(lzxType, 16)
-                    ?? throw new InvalidOperationException("Failed to instantiate FNA LzxDecoder(16)");
-                return (Func<Stream, int, Stream, int, int>)Delegate.CreateDelegate(
-                    typeof(Func<Stream, int, Stream, int, int>),
-                    dec,
-                    decompressMethod);
-            });
+            Type[] lzxCtorParams = { typeof(int) };
+            ConstructorInfo lzxCtor = lzxType.GetConstructor(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, lzxCtorParams, null)
+                ?? throw new InvalidOperationException("LzxDecoder(int) constructor not found");
+            ConcurrentDictionary<string, object> cacheLocks = new(StringComparer.Ordinal);
 
-            try
-            {
-                Parallel.ForEach(
-                    Partitioner.Create(files, loadBalance: true),
-                    file =>
+            Parallel.ForEach(
+                Partitioner.Create(files, loadBalance: true),
+                file =>
+                {
+                    byte[] src = File.ReadAllBytes(file);
+                    Interlocked.Add(ref bytesBefore, src.Length);
+
+                    if (!IsLzxXnb(src, out int xnbLength, out int uncompressedSize) || xnbLength != src.Length)
                     {
-                        byte[] src = File.ReadAllBytes(file);
-                        Interlocked.Add(ref bytesBefore, src.Length);
+                        Interlocked.Increment(ref skipped);
+                        Interlocked.Add(ref bytesAfter, src.Length);
+                        return;
+                    }
 
-                        if (!IsLzxXnb(src, out int xnbLength, out int uncompressedSize) || xnbLength != src.Length)
+                    byte[] dst;
+                    bool usedLz4;
+                    if (!string.IsNullOrWhiteSpace(cacheDir))
+                    {
+                        string hash = Convert.ToHexString(SHA256.HashData(src));
+                        string cacheFile = Path.Combine(cacheDir, hash[..2], hash + ".xnb");
+                        object hashLock = cacheLocks.GetOrAdd(hash, static _ => new object());
+                        lock (hashLock)
                         {
-                            Interlocked.Increment(ref skipped);
-                            Interlocked.Add(ref bytesAfter, src.Length);
-                            return;
-                        }
-
-                        string? cacheFile = null;
-                        if (!string.IsNullOrWhiteSpace(cacheDir))
-                        {
-                            string hash = Convert.ToHexString(SHA256.HashData(src));
-                            cacheFile = Path.Combine(cacheDir, hash[..2], hash + ".xnb");
                             if (File.Exists(cacheFile))
                             {
                                 byte[] cached = File.ReadAllBytes(cacheFile);
@@ -106,31 +103,26 @@ internal static class XnbTranscoder
                                     return;
                                 }
                             }
-                        }
 
-                        byte[] raw = DecompressLzxPayload(threadDecoder.Value!, src, xnbLength - 14, uncompressedSize);
-                        byte[] dst = EncodeBestXnb(src, raw, out bool usedLz4);
-
-                        if (cacheFile != null)
-                        {
+                            dst = DecodeAndEncodeXnb(lzxCtor, decompressMethod, src, xnbLength, uncompressedSize, out usedLz4);
                             Directory.CreateDirectory(Path.GetDirectoryName(cacheFile)!);
                             string tmpCache = cacheFile + ".tmp." + Environment.CurrentManagedThreadId;
                             File.WriteAllBytes(tmpCache, dst);
                             File.Move(tmpCache, cacheFile, overwrite: true);
                         }
+                    }
+                    else
+                    {
+                        dst = DecodeAndEncodeXnb(lzxCtor, decompressMethod, src, xnbLength, uncompressedSize, out usedLz4);
+                    }
 
-                        File.WriteAllBytes(file, dst);
-                        Interlocked.Add(ref bytesAfter, dst.Length);
-                        if (usedLz4)
-                            Interlocked.Increment(ref transcodedLz4);
-                        else
-                            Interlocked.Increment(ref storedUncompressed);
-                    });
-            }
-            finally
-            {
-                threadDecoder.Dispose();
-            }
+                    File.WriteAllBytes(file, dst);
+                    Interlocked.Add(ref bytesAfter, dst.Length);
+                    if (usedLz4)
+                        Interlocked.Increment(ref transcodedLz4);
+                    else
+                        Interlocked.Increment(ref storedUncompressed);
+                });
 
             return new XnbTranscodeStats(
                 files.Count,
@@ -145,6 +137,24 @@ internal static class XnbTranscoder
         {
             alc.Unload();
         }
+    }
+
+    private static byte[] DecodeAndEncodeXnb(
+        ConstructorInfo lzxCtor,
+        MethodInfo decompressMethod,
+        byte[] src,
+        int xnbLength,
+        int uncompressedSize,
+        out bool usedLz4)
+    {
+        // LzxDecoder maintains per-stream window/Huffman state across frames and cannot be reused across files.
+        object dec = lzxCtor.Invoke(new object[] { 16 });
+        var decFn = (Func<Stream, int, Stream, int, int>)Delegate.CreateDelegate(
+            typeof(Func<Stream, int, Stream, int, int>),
+            dec,
+            decompressMethod);
+        byte[] raw = DecompressLzxPayload(decFn, src, xnbLength - 14, uncompressedSize);
+        return EncodeBestXnb(src, raw, out usedLz4);
     }
 
     private static bool IsLzxXnb(byte[] data, out int xnbLength, out int uncompressedSize)
