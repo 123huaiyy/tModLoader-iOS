@@ -165,11 +165,11 @@ static CFRunLoopRef g_pacer_runloop = NULL;
 static pthread_mutex_t g_pace_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_pace_cond  = PTHREAD_COND_INITIALIZER;
 static uint64_t        g_vsync_seq = 0;
-static uint64_t        g_served_vsync_seq = 0;
 static _Atomic int     g_pacer_started = 0;
 static _Atomic int     g_pacer_ready = 0;
 static int             g_pacer_applied_fps = 0;
 static uint64_t        g_last_frame_done_ns = 0;
+static uint64_t        g_next_frame_deadline_ns = 0;
 
 static void tml_refresh_thermal_state(void) {
     NSProcessInfoThermalState st = [[NSProcessInfo processInfo] thermalState];
@@ -199,14 +199,17 @@ static void tml_wake_pacer_waiters(void) {
 @implementation TMLDisplayPacerTarget
 
 static void tml_apply_link_fps(CADisplayLink *link, int fps) {
+    // Run CADisplayLink at max ProMotion cadence when >= 60 Hz so deadline waits never quantize a 17ms frame down to 30 FPS.
+    int maxDisp = (g_max_display_fps >= 90) ? g_max_display_fps : fps;
+    int linkFps = (fps >= 60 && maxDisp > fps) ? maxDisp : fps;
     if (@available(iOS 15.0, *)) {
-        if (fps >= 120) {
+        if (linkFps >= 120) {
             link.preferredFrameRateRange = CAFrameRateRangeMake(80.0f, 120.0f, 120.0f);
         } else {
-            link.preferredFrameRateRange = CAFrameRateRangeMake((float)fps, (float)fps, (float)fps);
+            link.preferredFrameRateRange = CAFrameRateRangeMake((float)linkFps, (float)linkFps, (float)linkFps);
         }
     } else {
-        link.preferredFramesPerSecond = fps;
+        link.preferredFramesPerSecond = linkFps;
     }
 }
 
@@ -306,31 +309,53 @@ void tml_sdl_wait_next_frame(void) {
     }
 
     if (atomic_load_explicit(&g_pacer_ready, memory_order_acquire) != 0) {
-        pthread_mutex_lock(&g_pace_mutex);
-        uint64_t target_seq = g_served_vsync_seq + 1;
-        if (g_vsync_seq < target_seq) {
-            struct timespec deadline;
-            clock_gettime(CLOCK_REALTIME, &deadline);
-            deadline.tv_nsec += 50000000L; // 50ms failsafe
-            if (deadline.tv_nsec >= 1000000000L) {
-                deadline.tv_sec += 1;
-                deadline.tv_nsec -= 1000000000L;
-            }
-            while (g_vsync_seq < target_seq &&
+        int target_fps = tml_sdl_get_effective_target_fps();
+        if (target_fps < 15) target_fps = 60;
+        uint64_t period_ns = 1000000000ULL / (uint64_t)target_fps;
+        uint64_t cur_ns = tml_monotonic_ns();
+
+        if (g_next_frame_deadline_ns == 0) {
+            g_next_frame_deadline_ns = cur_ns + period_ns;
+        }
+
+        // Only wait if the frame completed ahead of its target frame interval; never double-wait on overruns.
+        if (cur_ns + 400000ULL < g_next_frame_deadline_ns) {
+            uint64_t wait_ns = g_next_frame_deadline_ns - cur_ns;
+            if (wait_ns > period_ns) wait_ns = period_ns;
+
+            pthread_mutex_lock(&g_pace_mutex);
+            struct timespec abs_dl;
+            clock_gettime(CLOCK_REALTIME, &abs_dl);
+            uint64_t total_nsec = (uint64_t)abs_dl.tv_nsec + wait_ns;
+            abs_dl.tv_sec += (time_t)(total_nsec / 1000000000ULL);
+            abs_dl.tv_nsec = (long)(total_nsec % 1000000000ULL);
+
+            uint64_t start_seq = g_vsync_seq;
+            while (g_vsync_seq == start_seq &&
                    !atomic_load_explicit(&g_resigning_active, memory_order_acquire) &&
                    !atomic_load_explicit(&g_modal_active, memory_order_acquire)) {
-                if (pthread_cond_timedwait(&g_pace_cond, &g_pace_mutex, &deadline) != 0) {
+                uint64_t check_ns = tml_monotonic_ns();
+                if (check_ns + 250000ULL >= g_next_frame_deadline_ns) break;
+                if (pthread_cond_timedwait(&g_pace_cond, &g_pace_mutex, &abs_dl) != 0) {
                     break;
                 }
             }
+            pthread_mutex_unlock(&g_pace_mutex);
         }
-        g_served_vsync_seq = g_vsync_seq;
-        pthread_mutex_unlock(&g_pace_mutex);
+
+        uint64_t after_wait_ns = tml_monotonic_ns();
+        uint64_t next_dl = g_next_frame_deadline_ns + period_ns;
+        if (next_dl <= after_wait_ns) {
+            next_dl = after_wait_ns + period_ns;
+        } else if (next_dl - after_wait_ns > period_ns * 2ULL) {
+            next_dl = after_wait_ns + period_ns;
+        }
+        g_next_frame_deadline_ns = next_dl;
     }
 
     if (pthread_main_np()) {
-        // Pump UIKit / SwiftUI / async downloads cleanly while SDL_main runs Terraria's game loop.
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0005, false);
+        // Non-blocking RunLoop pass to deliver UIKit/SwiftUI touches without burning 0.5ms per frame.
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, true);
     }
 }
 

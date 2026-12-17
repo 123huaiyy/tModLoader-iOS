@@ -86,6 +86,26 @@ MONO_PATH="$DOTNET_STAGE" "$AOT_CROSS" --aot="$CORE_AOT_ARGS" "$DOTNET_STAGE/Sys
 "$CLANG" -isysroot "$SDK" -arch arm64 -miphoneos-version-min="$MIN_IOS" -O2 \
     -c "$WORK/System.Private.CoreLib.s" -o "$WORK/System.Private.CoreLib.o"
 ls -lh "$WORK/System.Private.CoreLib.o"
+
+EXTRA_AOT_OBJS=()
+EXTRA_AOT_MODS=(
+    "TMLMono.GameFixes"
+    "System.Collections"
+    "System.Collections.Concurrent"
+    "System.Linq"
+    "System.Threading"
+)
+for mod in "${EXTRA_AOT_MODS[@]}"; do
+    EXTRA_ARGS="static,asmonly,full,interp,mtriple=arm64-ios"
+    EXTRA_ARGS+=",ntrampolines=2048,nrgctx-trampolines=2048,nimt-trampolines=512"
+    EXTRA_ARGS+=",ngsharedvt-trampolines=2048,nftnptr-arg-trampolines=1024,nunbox-arbitrary-trampolines=512"
+    EXTRA_ARGS+=",outfile=$WORK/${mod}.s"
+    MONO_PATH="$DOTNET_STAGE" "$AOT_CROSS" --aot="$EXTRA_ARGS" "$DOTNET_STAGE/${mod}.dll"
+    "$CLANG" -isysroot "$SDK" -arch arm64 -miphoneos-version-min="$MIN_IOS" -O2 \
+        -c "$WORK/${mod}.s" -o "$WORK/${mod}.o"
+    ls -lh "$WORK/${mod}.o"
+    EXTRA_AOT_OBJS+=("$WORK/${mod}.o")
+done
 echo "::endgroup::"
 
 echo "::group::Generate static native_syms.c (BCL + SDL2 + FNA3D + FAudio + theorafile)"
@@ -176,13 +196,14 @@ COMMON_CFLAGS=(
     -I"$MONO_INC"
 )
 
-OBJS=("$WORK/System.Private.CoreLib.o")
+OBJS=("$WORK/System.Private.CoreLib.o" "${EXTRA_AOT_OBJS[@]}")
 
 "$CLANG" "${COMMON_CFLAGS[@]}" -fobjc-arc -c "$ROOT/native/bridge.m" -o "$OBJ_DIR/bridge.o"
 "$CLANG" "${COMMON_CFLAGS[@]}" -fobjc-arc -c "$ROOT/native/sdl_shim.m" -o "$OBJ_DIR/sdl_shim.o"
 "$CLANG" "${COMMON_CFLAGS[@]}" -fobjc-arc -DSV_USE_LIBARCHIVE=1 -c "$ROOT/native/SVArchiveExtractor.m" -o "$OBJ_DIR/SVArchiveExtractor.o"
 "$CLANG" "${COMMON_CFLAGS[@]}" -fobjc-arc -c "$ROOT/native/SVDownloader.m" -o "$OBJ_DIR/SVDownloader.o"
 "$CLANG" "${COMMON_CFLAGS[@]}" -c "$ROOT/native/SVZipArchive.c" -o "$OBJ_DIR/SVZipArchive.o"
+"$CLANG" "${COMMON_CFLAGS[@]}" -O3 -c "$ROOT/native/tml_fastpath.c" -o "$OBJ_DIR/tml_fastpath.o"
 "$CLANG" "${COMMON_CFLAGS[@]}" -c "$DEPS_DIR/src/lz4.c" -o "$OBJ_DIR/lz4.o"
 "$CLANG" "${COMMON_CFLAGS[@]}" -c "$ROOT/native/workshop/SwiftSteam/chunk_zip.c" -o "$OBJ_DIR/chunk_zip.o"
 "$CLANG" "${COMMON_CFLAGS[@]}" -c "$ROOT/native/workshop/SwiftSteam/lzma_shim.c" -o "$OBJ_DIR/lzma_shim.o"
@@ -195,6 +216,7 @@ OBJS+=(
     "$OBJ_DIR/SVArchiveExtractor.o"
     "$OBJ_DIR/SVDownloader.o"
     "$OBJ_DIR/SVZipArchive.o"
+    "$OBJ_DIR/tml_fastpath.o"
     "$OBJ_DIR/lz4.o"
     "$OBJ_DIR/chunk_zip.o"
     "$OBJ_DIR/lzma_shim.o"
@@ -264,7 +286,7 @@ done
     -lz -lbz2 -liconv -licucore -lc++ -lresolv \
     -o "$APP_BUNDLE/tModLoader"
 
-nm -gU "$APP_BUNDLE/tModLoader" | grep -E ' _(main|mono_interp_redirect_method|mono_aot_module_System_Private_CoreLib_info)$'
+nm -gU "$APP_BUNDLE/tModLoader" | grep -E ' _(main|mono_interp_redirect_method|tml_bridge_lightmap_blur|tml_bridge_decode_dxt3_to_rgba8|mono_aot_module_System_Private_CoreLib_info|mono_aot_module_TMLMono_GameFixes_info)$'
 codesign --force --sign - "$APP_BUNDLE/tModLoader" || true
 ls -lh "$APP_BUNDLE/tModLoader"
 echo "::endgroup::"

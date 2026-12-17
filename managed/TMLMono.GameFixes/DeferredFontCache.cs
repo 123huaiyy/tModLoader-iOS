@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace TMLMono.GameFixes;
 
@@ -14,7 +15,16 @@ public static class DeferredFontCache
 {
     private const int SurfaceFormatColor = 0;
     private const int SurfaceFormatDxt3 = 5;
-    private const int MaxActiveFontPages = 80;
+    // Simplified Chinese glyphs span 150-250 256x256 pages (~0.25 MB each = ~38-63 MB total),
+    // while Death_Text 512x512 pages are 1 MB each (467 MB total). Bounding by VRAM bytes prevents
+    // CJK UI page thrashing while keeping large Death_Text cold-evicted first.
+    private const long MaxActiveFontVramBytes = 144L * 1024L * 1024L;
+    internal const long SoftTrimFontVramBytes = 112L * 1024L * 1024L;
+    private const int LargeFontPageThresholdBytes = 512 * 1024;
+
+    [DllImport("__Internal", EntryPoint = "tml_bridge_decode_dxt3_to_rgba8")]
+    private static unsafe extern int NativeDecodeDxt3ToRgba8(
+        byte* src, int srcLen, int width, int height, byte* dst, int dstLen);
 
     private sealed class DeferredPage
     {
@@ -28,6 +38,7 @@ public static class DeferredFontCache
         public object? MaterializedTex;
         public long LastUsedFrame;
         public LinkedListNode<(FontEntry Entry, DeferredPage Page)>? LruNode;
+        public int VramBytes => (Width > 0 && Height > 0) ? checked(Width * Height * 4) : 0;
     }
 
     private sealed class FontEntry
@@ -47,6 +58,9 @@ public static class DeferredFontCache
     private static readonly Queue<(object Tex, long EvictFrame)> s_pendingDispose = new();
 
     private static long s_frameIndex;
+    private static long s_activeVramBytes;
+    private static long s_materializeCount;
+    private static long s_evictCount;
     private static byte[]? s_rawScratch;
     private static byte[]? s_rgbaScratch;
 
@@ -277,11 +291,15 @@ public static class DeferredFontCache
 
             object? gd = GetGraphicsDevice(spriteBatch);
             object tex = BuildTexture2DFromPage(page, gd);
+            if (page.MaterializedTex != null)
+                s_activeVramBytes = Math.Max(0, s_activeVramBytes - page.VramBytes);
             page.MaterializedTex = tex;
+            s_activeVramBytes += page.VramBytes;
+            s_materializeCount++;
             TouchPageLru(entry, page);
             ApplyPageTextureToDictionary(entry, pageIdx, tex);
 
-            EvictColdPagesLocked(MaxActiveFontPages);
+            EvictColdPagesByBytesLocked(MaxActiveFontVramBytes);
             return tex;
         }
     }
@@ -301,6 +319,26 @@ public static class DeferredFontCache
         {
             EvictColdPagesLocked(maxToKeep);
             FlushPendingDisposalsLocked(forceAll: false);
+        }
+    }
+
+    public static void EvictColdPagesByBytes(long maxVramBytes)
+    {
+        lock (s_sync)
+        {
+            EvictColdPagesByBytesLocked(maxVramBytes);
+            FlushPendingDisposalsLocked(forceAll: false);
+        }
+    }
+
+    public static void GetStats(out int activePages, out long activeVramBytes, out long materializeCount, out long evictCount)
+    {
+        lock (s_sync)
+        {
+            activePages = s_lru.Count;
+            activeVramBytes = s_activeVramBytes;
+            materializeCount = s_materializeCount;
+            evictCount = s_evictCount;
         }
     }
 
@@ -393,7 +431,18 @@ public static class DeferredFontCache
         {
             if (s_rgbaScratch == null || s_rgbaScratch.Length < rgbaLen)
                 s_rgbaScratch = new byte[Math.Max(rgbaLen, 1024 * 1024)];
-            DecodeDxt3ToRgba8(s_rawScratch.AsSpan(0, page.RawLength), page.Width, page.Height, s_rgbaScratch.AsSpan(0, rgbaLen));
+
+            bool decodedNative = false;
+            if (OperatingSystem.IsIOS() && DesktopTextureFactoryHook == null)
+            {
+                fixed (byte* srcPtr = s_rawScratch)
+                fixed (byte* dstPtr = s_rgbaScratch)
+                {
+                    decodedNative = NativeDecodeDxt3ToRgba8(srcPtr, page.RawLength, page.Width, page.Height, dstPtr, rgbaLen) == 0;
+                }
+            }
+            if (!decodedNative)
+                DecodeDxt3ToRgba8(s_rawScratch.AsSpan(0, page.RawLength), page.Width, page.Height, s_rgbaScratch.AsSpan(0, rgbaLen));
             pixelBuf = s_rgbaScratch;
         }
         else
@@ -461,6 +510,20 @@ public static class DeferredFontCache
         page.LruNode = s_lru.AddLast((entry, page));
     }
 
+    private static void EvictSinglePageLocked(LinkedListNode<(FontEntry Entry, DeferredPage Page)> node, FontEntry entry, DeferredPage page)
+    {
+        s_lru.Remove(node);
+        page.LruNode = null;
+        if (page.MaterializedTex != null)
+        {
+            s_activeVramBytes = Math.Max(0, s_activeVramBytes - page.VramBytes);
+            s_evictCount++;
+            ApplyPageTextureToDictionary(entry, page.PageIndex, null);
+            s_pendingDispose.Enqueue((page.MaterializedTex, s_frameIndex));
+            page.MaterializedTex = null;
+        }
+    }
+
     private static void EvictColdPagesLocked(int maxToKeep)
     {
         if (s_lru.Count <= maxToKeep)
@@ -473,16 +536,35 @@ public static class DeferredFontCache
             (FontEntry entry, DeferredPage page) = node.Value;
             // Never evict page 0 or a page drawn in the current or previous frame (SpriteBatch may still queue it).
             if (page.PageIndex > 0 && page.LastUsedFrame + 2 <= s_frameIndex)
-            {
-                s_lru.Remove(node);
-                page.LruNode = null;
-                if (page.MaterializedTex != null)
-                {
-                    ApplyPageTextureToDictionary(entry, page.PageIndex, null);
-                    s_pendingDispose.Enqueue((page.MaterializedTex, s_frameIndex));
-                    page.MaterializedTex = null;
-                }
-            }
+                EvictSinglePageLocked(node, entry, page);
+            node = next;
+        }
+    }
+
+    private static void EvictColdPagesByBytesLocked(long maxVramBytes)
+    {
+        if (s_activeVramBytes <= maxVramBytes)
+            return;
+
+        // Pass 1: Evict oversized pages (e.g., Death_Text 512x512 = 1 MB each) oldest-first before 256x256 UI pages.
+        var node = s_lru.First;
+        while (node != null && s_activeVramBytes > maxVramBytes)
+        {
+            var next = node.Next;
+            (FontEntry entry, DeferredPage page) = node.Value;
+            if (page.PageIndex > 0 && page.VramBytes >= LargeFontPageThresholdBytes && page.LastUsedFrame + 2 <= s_frameIndex)
+                EvictSinglePageLocked(node, entry, page);
+            node = next;
+        }
+
+        // Pass 2: If still above budget, evict remaining cold LRU pages.
+        node = s_lru.First;
+        while (node != null && s_activeVramBytes > maxVramBytes)
+        {
+            var next = node.Next;
+            (FontEntry entry, DeferredPage page) = node.Value;
+            if (page.PageIndex > 0 && page.LastUsedFrame + 2 <= s_frameIndex)
+                EvictSinglePageLocked(node, entry, page);
             node = next;
         }
     }

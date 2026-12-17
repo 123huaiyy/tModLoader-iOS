@@ -34,7 +34,21 @@
 extern int monovm_initialize(int propertyCount, const char **propertyKeys, const char **propertyValues);
 extern int monovm_create_delegate(const char *assemblyName, const char *typeName, const char *methodName, void **delegate);
 extern void *mono_aot_module_System_Private_CoreLib_info;
+extern void *mono_aot_module_TMLMono_GameFixes_info;
+extern void *mono_aot_module_System_Collections_info;
+extern void *mono_aot_module_System_Collections_Concurrent_info;
+extern void *mono_aot_module_System_Linq_info;
+extern void *mono_aot_module_System_Threading_info;
 extern int mono_interp_redirect_method(void *from, void *to);
+
+extern int tml_bridge_decode_dxt3_to_rgba8(const uint8_t *src, int32_t src_len, int32_t width, int32_t height, uint8_t *dst, int32_t dst_len);
+extern uint64_t tml_bridge_lightmap_blur(
+    float *colors, const uint8_t *mask,
+    int32_t width, int32_t height, int32_t non_visible_padding,
+    float decay_air, float decay_solid,
+    float water_r, float water_g, float water_b,
+    float honey_r, float honey_g, float honey_b,
+    uint64_t seed);
 
 #include "sdl_shim.h"
 #include "ui/TMLOverlayBridge.h"
@@ -543,11 +557,13 @@ static void *lookup_sym_table(const TMLNativeSym *table, size_t count, const cha
 static const TMLNativeSym k_internal_syms[] = {
     { "mono_interp_redirect_method", (void *)&mono_interp_redirect_method },
     { "tml_bridge_consume_memory_purge_request", (void *)&tml_bridge_consume_memory_purge_request },
+    { "tml_bridge_decode_dxt3_to_rgba8", (void *)&tml_bridge_decode_dxt3_to_rgba8 },
     { "tml_bridge_get_bundle_dir", (void *)&tml_bridge_get_bundle_dir },
     { "tml_bridge_get_documents_dir", (void *)&tml_bridge_get_documents_dir },
     { "tml_bridge_get_effective_target_fps", (void *)&tml_bridge_get_effective_target_fps },
     { "tml_bridge_get_process_memory_bytes", (void *)&tml_bridge_get_process_memory_bytes },
     { "tml_bridge_is_jit_enabled", (void *)&tml_bridge_is_jit_enabled },
+    { "tml_bridge_lightmap_blur", (void *)&tml_bridge_lightmap_blur },
     { "tml_bridge_log_line", (void *)&tml_bridge_log_line },
     { "tml_bridge_lz4_compress", (void *)&tml_bridge_lz4_compress },
     { "tml_bridge_lz4_compress_bound", (void *)&tml_bridge_lz4_compress_bound },
@@ -561,6 +577,7 @@ static const TMLNativeSym k_internal_syms[] = {
     { "tml_overlay_pump_startup", (void *)&tml_overlay_pump_startup },
     { "tml_overlay_set_loading_progress_i", (void *)&tml_overlay_set_loading_progress_i },
     { "tml_overlay_set_loading_status", (void *)&tml_overlay_set_loading_status },
+    { "tml_sdl_get_fps_snapshot", (void *)&tml_sdl_get_fps_snapshot },
     { "tml_sdl_notify_menu_active", (void *)&tml_sdl_notify_menu_active },
     { "tml_sdl_wait_next_frame", (void *)&tml_sdl_wait_next_frame },
     { "tmlmono_get_clipboard", (void *)&tmlmono_get_clipboard },
@@ -931,6 +948,11 @@ static int tml_sdl_main(int argc, char *argv[]) {
             setenv("MONO_ENV_OPTIONS", "--interpreter", 1);
             setenv("MONO_INTERPRETER_OPTIONS", "-inline", 1);
             mono_aot_register_module((void **)mono_aot_module_System_Private_CoreLib_info);
+            mono_aot_register_module((void **)mono_aot_module_TMLMono_GameFixes_info);
+            mono_aot_register_module((void **)mono_aot_module_System_Collections_info);
+            mono_aot_register_module((void **)mono_aot_module_System_Collections_Concurrent_info);
+            mono_aot_register_module((void **)mono_aot_module_System_Linq_info);
+            mono_aot_register_module((void **)mono_aot_module_System_Threading_info);
             mono_jit_set_aot_mode(MONO_AOT_MODE_INTERP);
         } else {
             mono_jit_set_aot_mode(MONO_AOT_MODE_NONE);

@@ -848,7 +848,12 @@ internal static class Program
             mainDraw.Body.SimplifyMacros();
             il = mainDraw.Body.GetILProcessor();
             foreach (Instruction ret in mainDraw.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList())
-                il.InsertBefore(ret, il.Create(OpCodes.Call, onAfterDraw));
+            {
+                // Mutate ret in-place so `leave.s` / branch targets always invoke OnAfterGameDraw.
+                ret.OpCode = OpCodes.Call;
+                ret.Operand = onAfterDraw;
+                il.InsertAfter(ret, il.Create(OpCodes.Ret));
+            }
             mainDraw.Body.OptimizeMacros();
             Console.WriteLine("  tModLoader.dll: Main.Update/Draw -> MobileTouchController + NotifyGameLoopStarted + iOS res sync");
         }
