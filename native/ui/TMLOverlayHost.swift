@@ -165,6 +165,9 @@ final class TMLOverlayState: ObservableObject {
 
     func setLoadingProgress(_ progress: Double?, status: String) {
         let applyUpdate = {
+            if self.hasEnteredGameLoop && !status.isEmpty {
+                return
+            }
             let wasEmpty = self.loadingStatus.isEmpty
             let statusChanged = (self.loadingStatus != status)
             self.loadingStatus = status
@@ -349,6 +352,7 @@ final class TMLOverlayHost {
         gameLoopStarted = true
         DispatchQueue.main.async {
             TMLOverlayState.shared.hasEnteredGameLoop = true
+            TMLOverlayState.shared.setLoadingProgress(1.0, status: "")
             self.ensureOverlayOnTop(in: nil)
         }
     }

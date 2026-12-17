@@ -88,6 +88,25 @@ internal static class Program
         pinv.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvWinapi, "MessageBoxW", modRef);
         t.Methods.Add(pinv);
 
+        // Also synthesize a method calling Process.GetProcesses() + WorkingSet64()
+        var procType = typeof(System.Diagnostics.Process);
+        var getProcsRef = mod.ImportReference(procType.GetMethod("GetProcesses", Type.EmptyTypes)!);
+        var getCurrRef = mod.ImportReference(procType.GetMethod("GetCurrentProcess", Type.EmptyTypes)!);
+        var refreshRef = mod.ImportReference(procType.GetMethod("Refresh", Type.EmptyTypes)!);
+        var getWsRef = mod.ImportReference(procType.GetProperty("WorkingSet64")!.GetGetMethod()!);
+        var memCheck = new MethodDefinition("CheckMemory",
+            Mono.Cecil.MethodAttributes.Public | Mono.Cecil.MethodAttributes.Static,
+            mod.TypeSystem.Int64);
+        var ilMem = memCheck.Body.GetILProcessor();
+        ilMem.Emit(OpCodes.Call, getProcsRef);
+        ilMem.Emit(OpCodes.Pop);
+        ilMem.Emit(OpCodes.Call, getCurrRef);
+        ilMem.Emit(OpCodes.Dup);
+        ilMem.Emit(OpCodes.Callvirt, refreshRef);
+        ilMem.Emit(OpCodes.Callvirt, getWsRef);
+        ilMem.Emit(OpCodes.Ret);
+        t.Methods.Add(memCheck);
+
         using var ms = new MemoryStream();
         asm.Write(ms);
         CompatRewriteResult res = ModCompatRewriter.PrepareAssemblyFromBytes("FakeMod", "FakeMod.dll", ms.ToArray());
@@ -104,9 +123,18 @@ internal static class Program
         MethodDefinition msgBox = rewritten.MainModule.GetType("FakeMod.Entry").Methods.First(m => m.Name == "MessageBoxW");
         if (msgBox.IsPInvokeImpl || msgBox.HasPInvokeInfo || !msgBox.HasBody)
             throw new InvalidOperationException($"MessageBoxW PInvoke was not cleanly stubbed (IsPInvoke={msgBox.IsPInvokeImpl}, HasPInvoke={msgBox.HasPInvokeInfo}, HasBody={msgBox.HasBody})");
+        MethodDefinition memCheckRewritten = rewritten.MainModule.GetType("FakeMod.Entry").Methods.First(m => m.Name == "CheckMemory");
+        var rewrittenCalls = memCheckRewritten.Body.Instructions
+            .Where(i => i.Operand is MethodReference)
+            .Select(i => ((MethodReference)i.Operand).FullName)
+            .ToList();
+        if (!rewrittenCalls.Any(s => s.Contains("SafeGetProcesses")) ||
+            !rewrittenCalls.Any(s => s.Contains("NoOpProcessRefresh")) ||
+            !rewrittenCalls.Any(s => s.Contains("SafeGetProcessMemoryBytes")))
+            throw new InvalidOperationException("Process memory APIs were not rewritten in mod IL: " + string.Join("; ", rewrittenCalls));
 
         Directory.Delete(tmp, true);
-        Console.WriteLine("  [PASS] ModCompatRewriter (P/Invoke + 0Harmony + DotNetZip + cache path)");
+        Console.WriteLine("  [PASS] ModCompatRewriter (P/Invoke + Process memory + 0Harmony + DotNetZip + cache path)");
     }
 
     private static void TestLoggingPathsAndHooks()
@@ -131,9 +159,19 @@ internal static class Program
             throw new InvalidOperationException("SetEntryAssembly / GetEntryAssembly mismatch");
         TmlRuntimeHooks.LogFatalException("smoke fatal context", new InvalidOperationException("smoke inner"));
         TmlRuntimeHooks.ReportFatalError("smoke fatal hook check");
+        TmlRuntimeHooks.NotifyGameLoopStarted();
+        if (!TmlRuntimeHooks.StartupCompleted)
+            throw new InvalidOperationException("NotifyGameLoopStarted did not set StartupCompleted");
+        TmlRuntimeHooks.ReportLoadingProgress(0.34f, "should be suppressed after loop start");
+
+        int w = 800, h = 720, maxW = 1920, maxH = 1200;
+        bool fs = true;
+        TmlRuntimeHooks.ApplyInitialIOSDisplayConfig(ref w, ref h, ref fs, ref maxW, ref maxH);
+        if (MobileTouchController.ShouldSyncResolution(w, h, out _, out _))
+            throw new InvalidOperationException("ShouldSyncResolution should be false on non-iOS host");
 
         Directory.Delete(tmp, true);
-        Console.WriteLine("  [PASS] Logging/Archive paths + EntryAssembly + ReportFatalError hooks");
+        Console.WriteLine("  [PASS] Logging/Archive paths + EntryAssembly + StartupCompleted + DisplaySync hooks");
     }
 
     private static void TestMonoModInterpDetour()

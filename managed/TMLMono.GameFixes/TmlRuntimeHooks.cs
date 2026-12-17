@@ -36,6 +36,9 @@ public static class TmlRuntimeHooks
     [DllImport("__Internal", EntryPoint = "tml_bridge_report_fatal_error")]
     private static extern void NativeReportFatalError([MarshalAs(UnmanagedType.LPUTF8Str)] string message);
 
+    [DllImport("__Internal", EntryPoint = "tml_sdl_get_drawable_size")]
+    private static extern void NativeGetDrawableSize(out int width, out int height);
+
     private static float currentProgress;
     private static Assembly? entryAssembly;
     private static int startupPulseCounter;
@@ -177,6 +180,8 @@ public static class TmlRuntimeHooks
 
     public static void ReportLoadingStatus(string status)
     {
+        if (StartupCompleted && !string.IsNullOrEmpty(status))
+            return;
         if (!OperatingSystem.IsIOS())
             return;
         try { NativeSetLoadingStatus(status ?? ""); } catch { }
@@ -191,6 +196,8 @@ public static class TmlRuntimeHooks
         }
         else
         {
+            if (StartupCompleted)
+                return;
             float clamped = Math.Clamp(progress, 0.01f, 0.99f);
             if (clamped > currentProgress)
                 currentProgress = clamped;
@@ -334,6 +341,30 @@ public static class TmlRuntimeHooks
         if (!OperatingSystem.IsIOS())
             return;
         try { NativeReportFatalError(text); } catch { }
+    }
+
+    public static void ApplyInitialIOSDisplayConfig(
+        ref int width,
+        ref int height,
+        ref bool startFullscreen,
+        ref int maxScreenW,
+        ref int maxScreenH)
+    {
+        if (!OperatingSystem.IsIOS())
+            return;
+        try
+        {
+            NativeGetDrawableSize(out int dw, out int dh);
+            if (dw >= 320 && dh >= 200)
+            {
+                width = dw;
+                height = dh;
+                startFullscreen = false;
+                maxScreenW = Math.Max(maxScreenW, Math.Max(3840, dw));
+                maxScreenH = Math.Max(maxScreenH, Math.Max(2400, dh));
+            }
+        }
+        catch { }
     }
 
     public static string GetVanillaInstallDir() => ModControlStore.BundleDir;

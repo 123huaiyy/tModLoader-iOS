@@ -21,6 +21,9 @@ public static class CompatDesktopStubs
     [DllImport("__Internal", EntryPoint = "tmlmono_haptic_tap")]
     private static extern void NativeHapticTap(int style);
 
+    [DllImport("__Internal", EntryPoint = "tml_bridge_get_process_memory_bytes")]
+    private static extern ulong NativeGetProcessMemoryBytes();
+
     public static void OpenUrl(string? url)
     {
         if (string.IsNullOrWhiteSpace(url))
@@ -84,6 +87,26 @@ public static class CompatDesktopStubs
 
     public static Process? SafeProcessStartFileNameArgs(string? fileName, string? arguments)
         => SafeProcessStart(fileName == null ? null : new ProcessStartInfo(fileName, arguments ?? ""));
+
+    // Process memory/admin guards (System.Diagnostics.Process.GetProcesses / WorkingSet64 / PrivateMemorySize64 throw PlatformNotSupportedException on iOS)
+    public static Process[] SafeGetProcesses() => Array.Empty<Process>();
+    public static void NoOpProcessRefresh(Process? _) { }
+    public static void NoOpSetProcessPriority(Process? _, ProcessPriorityClass __) { }
+
+    public static long SafeGetProcessMemoryBytes(Process? _)
+    {
+        if (OperatingSystem.IsIOS())
+        {
+            try
+            {
+                ulong bytes = NativeGetProcessMemoryBytes();
+                if (bytes > 0)
+                    return bytes <= long.MaxValue ? (long)bytes : long.MaxValue;
+            }
+            catch { }
+        }
+        return GC.GetTotalMemory(false);
+    }
 
     // Console safety stubs (Console.ReadKey/ReadLine/Title/WindowWidth throw PlatformNotSupportedException on iOS)
     public static void NoOpSetConsoleTitle(string? _) { }

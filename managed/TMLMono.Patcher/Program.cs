@@ -764,23 +764,50 @@ internal static class Program
             Console.WriteLine("  tModLoader.dll: Workshop Downloader.Refresh -> TmlRuntimeHooks.AppendWorkshopModPaths");
         }
 
-        // 4.11 Main.Update & Main.Draw -> MobileTouchController + NotifyGameLoopStarted
+        // 4.11 Main.Update & Main.Draw -> MobileTouchController + NotifyGameLoopStarted + iOS display sync
         TypeDefinition mainType = mod.GetType("Terraria.Main")
             ?? throw new InvalidOperationException("Terraria.Main not found");
         FieldDefinition gameMenuField = mainType.Fields.First(f => f.Name == "gameMenu");
+        FieldDefinition showSplashField = mainType.Fields.First(f => f.Name == "showSplash");
+        FieldDefinition pendingWField = mainType.Fields.First(f => f.Name == "PendingResolutionWidth");
+        FieldDefinition pendingHField = mainType.Fields.First(f => f.Name == "PendingResolutionHeight");
+        MethodDefinition setResMethod = RequireMethod(mainType, "SetResolution", 2);
         MethodDefinition mainUpdate = mainType.Methods.First(m => m.Name == "Update" && m.Parameters.Count == 1);
         MethodDefinition mainDraw = mainType.Methods.First(m => m.Name == "Draw" && m.Parameters.Count == 1);
         MethodReference onBeforeUpdate = mod.ImportReference(RequireMethod(touchType, "OnBeforeGameUpdate", 1));
+        MethodReference shouldSyncRes = mod.ImportReference(RequireMethod(touchType, "ShouldSyncResolution", 4));
         MethodReference onAfterDraw = mod.ImportReference(RequireMethod(touchType, "OnAfterGameDraw", 0));
         MethodReference notifyStarted = mod.ImportReference(RequireMethod(hooksType, "NotifyGameLoopStarted", 0));
 
         {
             mainUpdate.Body.SimplifyMacros();
+            mainUpdate.Body.InitLocals = true;
+            var rwVar = new VariableDefinition(mod.TypeSystem.Int32);
+            var rhVar = new VariableDefinition(mod.TypeSystem.Int32);
+            mainUpdate.Body.Variables.Add(rwVar);
+            mainUpdate.Body.Variables.Add(rhVar);
+
             ILProcessor il = mainUpdate.Body.GetILProcessor();
             Instruction first = mainUpdate.Body.Instructions[0];
             il.InsertBefore(first, il.Create(OpCodes.Call, notifyStarted));
             il.InsertBefore(first, il.Create(OpCodes.Ldsfld, gameMenuField));
             il.InsertBefore(first, il.Create(OpCodes.Call, onBeforeUpdate));
+
+            // Dynamic iOS resolution sync (keeps Main backbuffer locked 1:1 with CAEAGLLayer drawable)
+            il.InsertBefore(first, il.Create(OpCodes.Ldsfld, showSplashField));
+            il.InsertBefore(first, il.Create(OpCodes.Brtrue, first));
+            il.InsertBefore(first, il.Create(OpCodes.Ldsfld, pendingWField));
+            il.InsertBefore(first, il.Create(OpCodes.Ldc_I4_0));
+            il.InsertBefore(first, il.Create(OpCodes.Ble, first));
+            il.InsertBefore(first, il.Create(OpCodes.Ldsfld, pendingWField));
+            il.InsertBefore(first, il.Create(OpCodes.Ldsfld, pendingHField));
+            il.InsertBefore(first, il.Create(OpCodes.Ldloca, rwVar));
+            il.InsertBefore(first, il.Create(OpCodes.Ldloca, rhVar));
+            il.InsertBefore(first, il.Create(OpCodes.Call, shouldSyncRes));
+            il.InsertBefore(first, il.Create(OpCodes.Brfalse, first));
+            il.InsertBefore(first, il.Create(OpCodes.Ldloc, rwVar));
+            il.InsertBefore(first, il.Create(OpCodes.Ldloc, rhVar));
+            il.InsertBefore(first, il.Create(OpCodes.Call, setResMethod));
             mainUpdate.Body.OptimizeMacros();
 
             mainDraw.Body.SimplifyMacros();
@@ -788,7 +815,87 @@ internal static class Program
             foreach (Instruction ret in mainDraw.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList())
                 il.InsertBefore(ret, il.Create(OpCodes.Call, onAfterDraw));
             mainDraw.Body.OptimizeMacros();
-            Console.WriteLine("  tModLoader.dll: Main.Update/Draw -> MobileTouchController + NotifyGameLoopStarted");
+            Console.WriteLine("  tModLoader.dll: Main.Update/Draw -> MobileTouchController + NotifyGameLoopStarted + iOS res sync");
+        }
+
+        // 4.11b Allow 600p/480p low-power modes without minScreenH=720 clamping & seed Main.LoadSettings to true iOS drawable size
+        {
+            MethodDefinition? mainCctor = mainType.Methods.FirstOrDefault(m => m.Name == ".cctor");
+            if (mainCctor != null && mainCctor.HasBody)
+            {
+                var insns = mainCctor.Body.Instructions;
+                for (int i = 1; i < insns.Count; i++)
+                {
+                    if (insns[i].OpCode == OpCodes.Stsfld
+                        && insns[i].Operand is FieldReference fr
+                        && fr.Name == "minScreenH"
+                        && insns[i - 1].OpCode == OpCodes.Ldc_I4
+                        && insns[i - 1].Operand is int minH && minH > 480)
+                    {
+                        insns[i - 1].Operand = 480;
+                        Console.WriteLine($"  tModLoader.dll: Main..cctor minScreenH {minH} -> 480");
+                        break;
+                    }
+                }
+            }
+
+            MethodDefinition loadSettings = RequireMethod(mainType, "LoadSettings", 0);
+            MethodReference applyIosDisp = mod.ImportReference(RequireMethod(hooksType, "ApplyInitialIOSDisplayConfig", 5));
+            FieldDefinition startFsField = mainType.Fields.First(f => f.Name == "startFullscreen");
+            FieldDefinition maxWField = mainType.Fields.First(f => f.Name == "maxScreenW");
+            FieldDefinition maxHField = mainType.Fields.First(f => f.Name == "maxScreenH");
+
+            loadSettings.Body.SimplifyMacros();
+            var lsInsns = loadSettings.Body.Instructions;
+            VariableDefinition? widthVar = null;
+            VariableDefinition? heightVar = null;
+            for (int i = 0; i + 2 < lsInsns.Count; i++)
+            {
+                if (lsInsns[i].OpCode == OpCodes.Ldstr && lsInsns[i].Operand is string key)
+                {
+                    if (key == "DisplayWidth" && lsInsns[i + 1].Operand is VariableDefinition wv)
+                        widthVar = wv;
+                    else if (key == "DisplayHeight" && lsInsns[i + 1].Operand is VariableDefinition hv)
+                        heightVar = hv;
+                }
+            }
+
+            Instruction? anchorInfoCall = null;
+            for (int i = 1; i + 1 < lsInsns.Count; i++)
+            {
+                if (lsInsns[i].OpCode == OpCodes.Callvirt
+                    && lsInsns[i].Operand is MethodReference mr
+                    && mr.Name == "Info"
+                    && Enumerable.Range(i + 1, Math.Min(12, lsInsns.Count - i - 1)).Any(k =>
+                        lsInsns[k].OpCode == OpCodes.Stsfld
+                        && lsInsns[k].Operand is FieldReference sf
+                        && sf.Name == "_renderTargetMaxSize"))
+                {
+                    anchorInfoCall = lsInsns[i];
+                    break;
+                }
+            }
+
+            if (widthVar == null || heightVar == null || anchorInfoCall == null)
+                throw new InvalidOperationException("Failed to locate Main.LoadSettings display variables or anchor");
+            ILProcessor il = loadSettings.Body.GetILProcessor();
+            Instruction[] hookSeq =
+            {
+                il.Create(OpCodes.Ldloca, widthVar),
+                il.Create(OpCodes.Ldloca, heightVar),
+                il.Create(OpCodes.Ldsflda, startFsField),
+                il.Create(OpCodes.Ldsflda, maxWField),
+                il.Create(OpCodes.Ldsflda, maxHField),
+                il.Create(OpCodes.Call, applyIosDisp),
+            };
+            Instruction prev = anchorInfoCall;
+            foreach (Instruction h in hookSeq)
+            {
+                il.InsertAfter(prev, h);
+                prev = h;
+            }
+            Console.WriteLine("  tModLoader.dll: Main.LoadSettings -> TmlRuntimeHooks.ApplyInitialIOSDisplayConfig");
+            loadSettings.Body.OptimizeMacros();
         }
 
         // 4.12 UIModBrowser.OnActivate -> open native SwiftUI Steam Workshop sheet
@@ -804,12 +911,12 @@ internal static class Program
             Console.WriteLine("  tModLoader.dll: UIModBrowser.OnActivate -> opens SwiftUI Steam Workshop");
         }
 
-        // 4.13 Guard Console.*, Process.Start, EntryAssembly, and desktop P/Invokes across tModLoader.dll
+        // 4.13 Guard Console.*, Process (Start/Memory/Priority), EntryAssembly, and desktop P/Invokes across tModLoader.dll
         int consCount = PatchConsoleCalls(mod, stubsType);
         int procCount = PatchProcessStartCalls(mod, stubsType);
         int pinvokeCount = StubDesktopPInvokes(mod, stubsType, extraModules: new[] { "libc" });
         int entryCount = RedirectEntryAssemblyCalls(mod, hooksType);
-        Console.WriteLine($"  tModLoader.dll: Console guards={consCount}, Process.Start={procCount}, P/Invokes stubbed={pinvokeCount}, EntryAssembly={entryCount}");
+        Console.WriteLine($"  tModLoader.dll: Console guards={consCount}, Process guards={procCount}, P/Invokes stubbed={pinvokeCount}, EntryAssembly={entryCount}");
 
         resolver.SynthesizeMissing(mod);
         asm.Write(dstPath);
@@ -872,6 +979,11 @@ internal static class Program
         MethodReference s1 = mod.ImportReference(RequireMethod(stubsType, "SafeProcessStart", 1));
         MethodReference s2 = mod.ImportReference(RequireMethod(stubsType, "SafeProcessStartFileName", 1));
         MethodReference s3 = mod.ImportReference(RequireMethod(stubsType, "SafeProcessStartFileNameArgs", 2));
+        MethodReference getProcs = mod.ImportReference(RequireMethod(stubsType, "SafeGetProcesses", 0));
+        MethodReference refresh = mod.ImportReference(RequireMethod(stubsType, "NoOpProcessRefresh", 1));
+        MethodReference setPrio = mod.ImportReference(RequireMethod(stubsType, "NoOpSetProcessPriority", 2));
+        MethodReference getMem = mod.ImportReference(RequireMethod(stubsType, "SafeGetProcessMemoryBytes", 1));
+
         int count = 0;
         foreach (TypeDefinition t in AllTypes(mod))
         {
@@ -882,24 +994,27 @@ internal static class Program
                 {
                     if ((ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt) || ins.Operand is not MethodReference mr)
                         continue;
-                    if (mr.DeclaringType?.FullName != "System.Diagnostics.Process" || mr.Name != "Start")
+                    if (mr.DeclaringType?.FullName != "System.Diagnostics.Process")
                         continue;
-                    if (mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.Diagnostics.ProcessStartInfo")
+
+                    MethodReference? target = mr.Name switch
+                    {
+                        "Start" when mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.Diagnostics.ProcessStartInfo" => s1,
+                        "Start" when mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.String" => s2,
+                        "Start" when mr.Parameters.Count == 2 && mr.Parameters[0].ParameterType.FullName == "System.String" && mr.Parameters[1].ParameterType.FullName == "System.String" => s3,
+                        "GetProcesses" when mr.Parameters.Count == 0 => getProcs,
+                        "Refresh" when mr.Parameters.Count == 0 => refresh,
+                        "set_PriorityClass" when mr.Parameters.Count == 1 => setPrio,
+                        "get_WorkingSet64" or "get_PrivateMemorySize64" or "get_VirtualMemorySize64"
+                            or "get_PagedMemorySize64" or "get_PeakWorkingSet64"
+                            or "get_PeakPagedMemorySize64" or "get_PeakVirtualMemorySize64"
+                            when mr.Parameters.Count == 0 => getMem,
+                        _ => null,
+                    };
+                    if (target != null)
                     {
                         ins.OpCode = OpCodes.Call;
-                        ins.Operand = s1;
-                        count++;
-                    }
-                    else if (mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.String")
-                    {
-                        ins.OpCode = OpCodes.Call;
-                        ins.Operand = s2;
-                        count++;
-                    }
-                    else if (mr.Parameters.Count == 2 && mr.Parameters[0].ParameterType.FullName == "System.String" && mr.Parameters[1].ParameterType.FullName == "System.String")
-                    {
-                        ins.OpCode = OpCodes.Call;
-                        ins.Operand = s3;
+                        ins.Operand = target;
                         count++;
                     }
                 }

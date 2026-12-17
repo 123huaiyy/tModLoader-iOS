@@ -29,7 +29,7 @@ public sealed class CompatRewriteResult
 /// </summary>
 public static class ModCompatRewriter
 {
-    public const int EngineVersion = 1;
+    public const int EngineVersion = 2;
 
     private static readonly HashSet<string> SafeDesktopPInvokeModules = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -200,28 +200,33 @@ public static class ModCompatRewriter
                             continue;
                         }
 
-                        if (mr.DeclaringType?.FullName == "System.Diagnostics.Process" && mr.Name == "Start")
+                        if (mr.DeclaringType?.FullName == "System.Diagnostics.Process")
                         {
-                            if (mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.Diagnostics.ProcessStartInfo")
+                            MethodReference? procTarget = mr.Name switch
+                            {
+                                "Start" when mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.Diagnostics.ProcessStartInfo"
+                                    => stubMethods["SafeProcessStart"],
+                                "Start" when mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.String"
+                                    => stubMethods["SafeProcessStartFileName"],
+                                "Start" when mr.Parameters.Count == 2 && mr.Parameters[0].ParameterType.FullName == "System.String" && mr.Parameters[1].ParameterType.FullName == "System.String"
+                                    => stubMethods["SafeProcessStartFileNameArgs"],
+                                "GetProcesses" when mr.Parameters.Count == 0
+                                    => stubMethods["SafeGetProcesses"],
+                                "Refresh" when mr.Parameters.Count == 0
+                                    => stubMethods["NoOpProcessRefresh"],
+                                "set_PriorityClass" when mr.Parameters.Count == 1
+                                    => stubMethods["NoOpSetProcessPriority"],
+                                "get_WorkingSet64" or "get_PrivateMemorySize64" or "get_VirtualMemorySize64"
+                                    or "get_PagedMemorySize64" or "get_PeakWorkingSet64"
+                                    or "get_PeakPagedMemorySize64" or "get_PeakVirtualMemorySize64"
+                                    when mr.Parameters.Count == 0
+                                    => stubMethods["SafeGetProcessMemoryBytes"],
+                                _ => null,
+                            };
+                            if (procTarget != null)
                             {
                                 ins.OpCode = OpCodes.Call;
-                                ins.Operand = stubMethods["SafeProcessStart"];
-                                processStubbed++;
-                                edits++;
-                                changed = true;
-                            }
-                            else if (mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.String")
-                            {
-                                ins.OpCode = OpCodes.Call;
-                                ins.Operand = stubMethods["SafeProcessStartFileName"];
-                                processStubbed++;
-                                edits++;
-                                changed = true;
-                            }
-                            else if (mr.Parameters.Count == 2 && mr.Parameters[0].ParameterType.FullName == "System.String" && mr.Parameters[1].ParameterType.FullName == "System.String")
-                            {
-                                ins.OpCode = OpCodes.Call;
-                                ins.Operand = stubMethods["SafeProcessStartFileNameArgs"];
+                                ins.Operand = procTarget;
                                 processStubbed++;
                                 edits++;
                                 changed = true;

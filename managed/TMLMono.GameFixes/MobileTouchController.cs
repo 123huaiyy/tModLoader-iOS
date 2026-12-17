@@ -23,8 +23,14 @@ public static class MobileTouchController
     [DllImport("__Internal", EntryPoint = "tml_bridge_trim_memory")]
     private static extern void NativeTrimMemory();
 
+    [DllImport("__Internal", EntryPoint = "tml_sdl_get_drawable_size")]
+    private static extern void NativeGetDrawableSize(out int width, out int height);
+
     private static int lastMenuState = -1;
     private static long lastGcCheckMs;
+    private static int lastAppliedW;
+    private static int lastAppliedH;
+    private static long lastResSyncMs;
 
     public static void OnBeforeGameUpdate(bool inMenu)
     {
@@ -74,6 +80,39 @@ public static class MobileTouchController
         {
             try { NativeWaitNextFrame(); } catch { }
         }
+    }
+
+    public static bool ShouldSyncResolution(int currentW, int currentH, out int targetW, out int targetH)
+    {
+        targetW = currentW;
+        targetH = currentH;
+        if (!OperatingSystem.IsIOS() || currentW <= 0 || currentH <= 0)
+            return false;
+
+        try
+        {
+            NativeGetDrawableSize(out int dw, out int dh);
+            if (dw < 320 || dh < 200)
+                return false;
+            if (dw == currentW && dh == currentH)
+            {
+                lastAppliedW = dw;
+                lastAppliedH = dh;
+                return false;
+            }
+            long now = Environment.TickCount64;
+            if ((dw != lastAppliedW || dh != lastAppliedH) && (lastResSyncMs == 0 || now - lastResSyncMs >= 200))
+            {
+                lastAppliedW = dw;
+                lastAppliedH = dh;
+                lastResSyncMs = now;
+                targetW = dw;
+                targetH = dh;
+                return true;
+            }
+        }
+        catch { }
+        return false;
     }
 
     public static int GetTargetFps()

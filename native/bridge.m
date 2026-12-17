@@ -396,11 +396,19 @@ const char *tml_bridge_get_jit_status_text(void) {
     return g_jit_status_text;
 }
 
-void tml_bridge_get_memory_snapshot(int *out_footprint_mb, int *out_total_mb) {
+static uint64_t tml_read_phys_footprint_bytes(void) {
     task_vm_info_data_t vmInfo;
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmInfo, &count);
-    uint64_t usedBytes = (kr == KERN_SUCCESS) ? vmInfo.phys_footprint : 0;
+    return (kr == KERN_SUCCESS) ? (uint64_t)vmInfo.phys_footprint : 0ULL;
+}
+
+uint64_t tml_bridge_get_process_memory_bytes(void) {
+    return tml_read_phys_footprint_bytes();
+}
+
+void tml_bridge_get_memory_snapshot(int *out_footprint_mb, int *out_total_mb) {
+    uint64_t usedBytes = tml_read_phys_footprint_bytes();
     uint64_t availBytes = 0;
     if (@available(iOS 13.0, *)) {
         availBytes = (uint64_t)os_proc_available_memory();
@@ -514,6 +522,7 @@ static const TMLNativeSym k_internal_syms[] = {
     { "tml_bridge_get_bundle_dir", (void *)&tml_bridge_get_bundle_dir },
     { "tml_bridge_get_documents_dir", (void *)&tml_bridge_get_documents_dir },
     { "tml_bridge_get_effective_target_fps", (void *)&tml_bridge_get_effective_target_fps },
+    { "tml_bridge_get_process_memory_bytes", (void *)&tml_bridge_get_process_memory_bytes },
     { "tml_bridge_is_jit_enabled", (void *)&tml_bridge_is_jit_enabled },
     { "tml_bridge_log_line", (void *)&tml_bridge_log_line },
     { "tml_bridge_prompt_text_input", (void *)&tml_bridge_prompt_text_input },
@@ -562,6 +571,9 @@ static void *tml_pinvoke_override(const char *library_name, const char *entrypoi
     }
 
     if (strncmp(lib, "FNA3D", 5) == 0 || strncmp(lib, "libFNA3D", 8) == 0) {
+        if (strcmp(entrypoint_name, "FNA3D_GetDrawableSize") == 0) {
+            return (void *)&tml_FNA3D_GetDrawableSize;
+        }
         void *sym = lookup_sym_table(tml_fna3d_syms, tml_fna3d_syms_count, entrypoint_name);
         return sym ?: dlsym(RTLD_DEFAULT, entrypoint_name);
     }

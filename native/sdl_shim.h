@@ -52,6 +52,7 @@ int tml_sdl_get_thermal_state(void);
 void tml_touch_set_render_resolution_mode(int mode);
 int tml_touch_get_render_resolution_mode(void);
 void tml_sdl_get_drawable_size(int *out_w, int *out_h);
+void tml_FNA3D_GetDrawableSize(void *window, int *w, int *h);
 void tml_sdl_get_resolution_preview(int mode, int *out_w, int *out_h, float *out_scale);
 
 // App lifecycle / modal isolation / FPS telemetry.
