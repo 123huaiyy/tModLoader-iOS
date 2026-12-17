@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace TMLMono.GameFixes;
@@ -53,6 +54,43 @@ public static class CompatStartupHelpers
     private static long s_accUpdateTicks;
     private static long s_accDrawTicks;
     private static int s_perfFrames;
+    private static bool s_perfDetailPending;
+
+    // 2-slot persistent GCHandle cache for LightingEngine._activeLightMap/_workingLightMap Vector3[] swaps
+    private static readonly object s_lightCacheLock = new object();
+    private static object? s_cachedLightEngine;
+    private static Array? s_pinArr0;
+    private static Array? s_pinArr1;
+    private static GCHandle s_pinH0;
+    private static GCHandle s_pinH1;
+    private static IntPtr s_pinPtr0;
+    private static IntPtr s_pinPtr1;
+    private static bool s_pinUseNextZero;
+    private static IntPtr s_activeColorsPtr;
+    private static int s_activeColorsLen;
+    private static int s_activeMapW;
+    private static int s_activeMapH;
+    private static int s_activeAreaX;
+    private static int s_activeAreaY;
+    private static int s_activeAreaW;
+    private static int s_activeAreaH;
+
+    private const int MeasureCacheSize = 1024;
+    private const int MeasureCacheMaxLen = 160;
+
+    private struct MeasureCacheEntry
+    {
+        public object? Font;
+        public string? Text;
+        public int Hash;
+        public int LineSpacing;
+        public float CharSpacing;
+        public float Width;
+        public float Height;
+    }
+
+    [ThreadStatic]
+    private static MeasureCacheEntry[]? t_measureCache;
 
     /// <summary>
     /// Normalizes Mono invariant-mode culture casing mismatches back to tModLoader's canonical names.
@@ -341,6 +379,426 @@ public static class CompatStartupHelpers
         return true;
     }
 
+    /// <summary>
+    /// Persistently pins and caches the active LightingEngine lightmap (and working swap buffer in a 2-slot ring)
+    /// once per LightingEngine.Present() instead of pinning per tile inside Mono Interpreter.
+    /// </summary>
+    public static void SyncActiveLightMap(
+        object? engine, Array? colorsArray,
+        int mapW, int mapH,
+        int areaX, int areaY, int areaW, int areaH)
+    {
+        if (engine == null || colorsArray == null || colorsArray.Length <= 0 || mapW <= 0 || mapH <= 0)
+        {
+            ClearActiveLightMap();
+            return;
+        }
+
+        lock (s_lightCacheLock)
+        {
+            IntPtr ptr = IntPtr.Zero;
+            if (ReferenceEquals(colorsArray, s_pinArr0) && s_pinH0.IsAllocated)
+            {
+                ptr = s_pinPtr0;
+            }
+            else if (ReferenceEquals(colorsArray, s_pinArr1) && s_pinH1.IsAllocated)
+            {
+                ptr = s_pinPtr1;
+            }
+            else
+            {
+                GCHandle newHandle;
+                IntPtr newPtr;
+                try
+                {
+                    newHandle = GCHandle.Alloc(colorsArray, GCHandleType.Pinned);
+                    newPtr = newHandle.AddrOfPinnedObject();
+                }
+                catch
+                {
+                    s_cachedLightEngine = null;
+                    s_activeColorsPtr = IntPtr.Zero;
+                    s_activeColorsLen = 0;
+                    return;
+                }
+
+                // Clear active pointer before freeing an evicted pin handle.
+                s_activeColorsPtr = IntPtr.Zero;
+                s_activeColorsLen = 0;
+
+                if (s_pinUseNextZero)
+                {
+                    if (s_pinH0.IsAllocated)
+                        s_pinH0.Free();
+                    s_pinArr0 = colorsArray;
+                    s_pinH0 = newHandle;
+                    s_pinPtr0 = newPtr;
+                }
+                else
+                {
+                    if (s_pinH1.IsAllocated)
+                        s_pinH1.Free();
+                    s_pinArr1 = colorsArray;
+                    s_pinH1 = newHandle;
+                    s_pinPtr1 = newPtr;
+                }
+                s_pinUseNextZero = !s_pinUseNextZero;
+                ptr = newPtr;
+            }
+
+            s_cachedLightEngine = engine;
+            s_activeMapW = mapW;
+            s_activeMapH = mapH;
+            s_activeAreaX = areaX;
+            s_activeAreaY = areaY;
+            s_activeAreaW = areaW;
+            s_activeAreaH = areaH;
+            s_activeColorsLen = colorsArray.Length;
+            s_activeColorsPtr = ptr;
+        }
+    }
+
+    public static void ClearActiveLightMap()
+    {
+        lock (s_lightCacheLock)
+        {
+            s_cachedLightEngine = null;
+            s_activeColorsPtr = IntPtr.Zero;
+            s_activeColorsLen = 0;
+            s_activeMapW = 0;
+            s_activeMapH = 0;
+        }
+    }
+
+    /// <summary>
+    /// Cached AOT replacement for Lighting.GetCornerColors: reads persistently pinned _activeLightMap._colors
+    /// and writes 4 packed Color values directly into VertexColors* (16 bytes).
+    /// </summary>
+    public static unsafe bool TryFastCornerColorsCached(
+        object? activeEngine, int x, int y, float factor, IntPtr outVertexColorsPtr)
+    {
+        IntPtr colorsPtr = s_activeColorsPtr;
+        if (colorsPtr == IntPtr.Zero || !ReferenceEquals(activeEngine, s_cachedLightEngine) || outVertexColorsPtr == IntPtr.Zero)
+            return false;
+
+        int mapW = s_activeMapW;
+        int mapH = s_activeMapH;
+        int colorsLen = s_activeColorsLen;
+        int areaX = s_activeAreaX;
+        int areaY = s_activeAreaY;
+        int areaW = s_activeAreaW;
+        int areaH = s_activeAreaH;
+
+        float* colors = (float*)colorsPtr;
+        uint* dst = (uint*)outVertexColorsPtr;
+        uint lx = (uint)(x - areaX);
+        uint ly = (uint)(y - areaY);
+
+        if (lx >= 1u && ly >= 1u &&
+            lx + 1u < (uint)areaW && ly + 1u < (uint)areaH &&
+            lx + 1u < (uint)mapW && ly + 1u < (uint)mapH)
+        {
+            uint colStride = (uint)mapH * 3u;
+            uint centerOff = (lx * (uint)mapH + ly) * 3u;
+            if (centerOff >= colStride + 3u && centerOff + colStride + 6u <= (uint)colorsLen * 3u)
+            {
+                float* mc = colors + centerOff;
+                float* ml = mc - colStride;
+                float* mr = mc + colStride;
+
+                float tlr = ml[-3], tlg = ml[-2], tlb = ml[-1];
+                float lr  = ml[0],  lg  = ml[1],  lb  = ml[2];
+                float blr = ml[3],  blg = ml[4],  blb = ml[5];
+
+                float tr  = mc[-3], tg  = mc[-2], tb  = mc[-1];
+                float cr  = mc[0],  cg  = mc[1],  cb  = mc[2];
+                float br  = mc[3],  bg  = mc[4],  bb  = mc[5];
+
+                float trr = mr[-3], trg = mr[-2], trb = mr[-1];
+                float rr  = mr[0],  rg  = mr[1],  rb  = mr[2];
+                float brr = mr[3],  brg = mr[4],  brb = mr[5];
+
+                dst[0] = PackCornerLight(tr, tg, tb, tlr, tlg, tlb, lr, lg, lb, cr, cg, cb, factor);
+                dst[1] = PackCornerLight(tr, tg, tb, trr, trg, trb, rr, rg, rb, cr, cg, cb, factor);
+                dst[2] = PackCornerLight(br, bg, bb, blr, blg, blb, lr, lg, lb, cr, cg, cb, factor);
+                dst[3] = PackCornerLight(br, bg, bb, brr, brg, brb, rr, rg, rb, cr, cg, cb, factor);
+                return true;
+            }
+        }
+
+        SampleLightMap(colors, colorsLen, mapW, mapH, areaX, areaY, areaW, areaH, x,     y,     out float cr2,  out float cg2,  out float cb2);
+        SampleLightMap(colors, colorsLen, mapW, mapH, areaX, areaY, areaW, areaH, x,     y - 1, out float tr2,  out float tg2,  out float tb2);
+        SampleLightMap(colors, colorsLen, mapW, mapH, areaX, areaY, areaW, areaH, x,     y + 1, out float br2,  out float bg2,  out float bb2);
+        SampleLightMap(colors, colorsLen, mapW, mapH, areaX, areaY, areaW, areaH, x - 1, y,     out float lr2,  out float lg2,  out float lb2);
+        SampleLightMap(colors, colorsLen, mapW, mapH, areaX, areaY, areaW, areaH, x + 1, y,     out float rr2,  out float rg2,  out float rb2);
+        SampleLightMap(colors, colorsLen, mapW, mapH, areaX, areaY, areaW, areaH, x - 1, y - 1, out float tlr2, out float tlg2, out float tlb2);
+        SampleLightMap(colors, colorsLen, mapW, mapH, areaX, areaY, areaW, areaH, x + 1, y - 1, out float trr2, out float trg2, out float trb2);
+        SampleLightMap(colors, colorsLen, mapW, mapH, areaX, areaY, areaW, areaH, x - 1, y + 1, out float blr2, out float blg2, out float blb2);
+        SampleLightMap(colors, colorsLen, mapW, mapH, areaX, areaY, areaW, areaH, x + 1, y + 1, out float brr2, out float brg2, out float brb2);
+
+        dst[0] = PackCornerLight(tr2, tg2, tb2, tlr2, tlg2, tlb2, lr2, lg2, lb2, cr2, cg2, cb2, factor);
+        dst[1] = PackCornerLight(tr2, tg2, tb2, trr2, trg2, trb2, rr2, rg2, rb2, cr2, cg2, cb2, factor);
+        dst[2] = PackCornerLight(br2, bg2, bb2, blr2, blg2, blb2, lr2, lg2, lb2, cr2, cg2, cb2, factor);
+        dst[3] = PackCornerLight(br2, bg2, bb2, brr2, brg2, brb2, rr2, rg2, rb2, cr2, cg2, cb2, factor);
+        return true;
+    }
+
+    /// <summary>
+    /// Cached AOT replacement for Lighting.GetColor(int, int) and Lighting.GetColor(Point):
+    /// writes packed RGBA directly into Color* (4 bytes).
+    /// </summary>
+    public static unsafe bool TryFastGetColorCached(
+        object? activeEngine, int x, int y, float scale255, IntPtr outColorPtr)
+    {
+        IntPtr colorsPtr = s_activeColorsPtr;
+        if (colorsPtr == IntPtr.Zero || !ReferenceEquals(activeEngine, s_cachedLightEngine) || outColorPtr == IntPtr.Zero)
+            return false;
+
+        SampleLightMap(
+            (float*)colorsPtr, s_activeColorsLen,
+            s_activeMapW, s_activeMapH,
+            s_activeAreaX, s_activeAreaY, s_activeAreaW, s_activeAreaH,
+            x, y, out float r, out float g, out float b);
+
+        int ir = (int)(r * scale255);
+        int ig = (int)(g * scale255);
+        int ib = (int)(b * scale255);
+        if (ir > 255) ir = 255; else if (ir < 0) ir = 0;
+        if (ig > 255) ig = 255; else if (ig < 0) ig = 0;
+        if (ib > 255) ib = 255; else if (ib < 0) ib = 0;
+        *(uint*)outColorPtr = (uint)ir | ((uint)ig << 8) | ((uint)ib << 16) | 0xFF000000u;
+        return true;
+    }
+
+    /// <summary>
+    /// Cached AOT replacement for Lighting.GetColor(int, int, Color) and Lighting.GetColor(Point, Color):
+    /// multiplies cached lightmap sample by oldColor RGB (preserving A or forcing 255 according to preserveAlpha).
+    /// </summary>
+    public static unsafe bool TryFastGetColorTintedCached(
+        object? activeEngine, int x, int y, uint oldPacked, float brightnessScale, bool preserveAlpha, IntPtr outColorPtr)
+    {
+        IntPtr colorsPtr = s_activeColorsPtr;
+        if (colorsPtr == IntPtr.Zero || !ReferenceEquals(activeEngine, s_cachedLightEngine) || outColorPtr == IntPtr.Zero)
+            return false;
+
+        SampleLightMap(
+            (float*)colorsPtr, s_activeColorsLen,
+            s_activeMapW, s_activeMapH,
+            s_activeAreaX, s_activeAreaY, s_activeAreaW, s_activeAreaH,
+            x, y, out float r, out float g, out float b);
+
+        float oldR = (oldPacked & 0xFFu);
+        float oldG = ((oldPacked >> 8) & 0xFFu);
+        float oldB = ((oldPacked >> 16) & 0xFFu);
+        uint outA = preserveAlpha ? (oldPacked & 0xFF000000u) : 0xFF000000u;
+
+        int ir = (int)(r * oldR * brightnessScale);
+        int ig = (int)(g * oldG * brightnessScale);
+        int ib = (int)(b * oldB * brightnessScale);
+        if (ir > 255) ir = 255; else if (ir < 0) ir = 0;
+        if (ig > 255) ig = 255; else if (ig < 0) ig = 0;
+        if (ib > 255) ib = 255; else if (ib < 0) ib = 0;
+        *(uint*)outColorPtr = (uint)ir | ((uint)ig << 8) | ((uint)ib << 16) | outA;
+        return true;
+    }
+
+    /// <summary>
+    /// Native AOT replacement for FNA SpriteBatch.GenerateVertexInfo (eliminates 321-IL-op interpreted vertex packing
+    /// on every UI element, glyph, menu widget, sprite, and render target quad).
+    /// </summary>
+    public static unsafe void FastSbGenerateVertexInfo(
+        IntPtr spritePtr,
+        float sourceX, float sourceY, float sourceW, float sourceH,
+        float destinationX, float destinationY, float destinationW, float destinationH,
+        uint packedColor,
+        float originX, float originY,
+        float rotationSin, float rotationCos,
+        float depth,
+        byte effects)
+    {
+        float* f = (float*)spritePtr;
+        uint* u = (uint*)spritePtr;
+
+        float cx0 = -originX * destinationW;
+        float cx1 = cx0 + destinationW;
+        float cy0 = -originY * destinationH;
+        float cy1 = cy0 + destinationH;
+
+        byte e = (byte)(effects & 3);
+        float uL = (e & 1) != 0 ? (sourceX + sourceW) : sourceX;
+        float uR = (e & 1) != 0 ? sourceX : (sourceX + sourceW);
+        float vT = (e & 2) != 0 ? (sourceY + sourceH) : sourceY;
+        float vB = (e & 2) != 0 ? sourceY : (sourceY + sourceH);
+
+        if (rotationSin == 0f && rotationCos == 1f)
+        {
+            float px0 = cx0 + destinationX;
+            float px1 = cx1 + destinationX;
+            float py0 = cy0 + destinationY;
+            float py1 = cy1 + destinationY;
+
+            // Corner 0 (TL)
+            f[0] = px0; f[1] = py0; f[2] = depth; u[3] = packedColor; f[4] = uL; f[5] = vT;
+            // Corner 1 (TR)
+            f[6] = px1; f[7] = py0; f[8] = depth; u[9] = packedColor; f[10] = uR; f[11] = vT;
+            // Corner 2 (BL)
+            f[12] = px0; f[13] = py1; f[14] = depth; u[15] = packedColor; f[16] = uL; f[17] = vB;
+            // Corner 3 (BR)
+            f[18] = px1; f[19] = py1; f[20] = depth; u[21] = packedColor; f[22] = uR; f[23] = vB;
+            return;
+        }
+
+        // General rotated quad: (-sin * cy + cos * cx + dx, cos * cy + sin * cx + dy)
+        float rx0 = rotationCos * cx0 + destinationX;
+        float rx1 = rotationCos * cx1 + destinationX;
+        float sx0 = rotationSin * cx0 + destinationY;
+        float sx1 = rotationSin * cx1 + destinationY;
+        float msy0 = -rotationSin * cy0;
+        float msy1 = -rotationSin * cy1;
+        float cyr0 = rotationCos * cy0;
+        float cyr1 = rotationCos * cy1;
+
+        f[0] = rx0 + msy0; f[1] = cyr0 + sx0; f[2] = depth; u[3] = packedColor; f[4] = uL; f[5] = vT;
+        f[6] = rx1 + msy0; f[7] = cyr0 + sx1; f[8] = depth; u[9] = packedColor; f[10] = uR; f[11] = vT;
+        f[12] = rx0 + msy1; f[13] = cyr1 + sx0; f[14] = depth; u[15] = packedColor; f[16] = uL; f[17] = vB;
+        f[18] = rx1 + msy1; f[19] = cyr1 + sx1; f[20] = depth; u[21] = packedColor; f[22] = uR; f[23] = vB;
+    }
+
+    /// <summary>
+    /// Native AOT replacement for Terraria.Graphics.TileBatch.QueueSprite vertex calculation &amp; packing.
+    /// Reads destinationRect/origin/colors/sourceRect/texCoordTL/texCoordBR from caller stack args by IntPtr
+    /// and writes 4 contiguous VertexPositionColorTexture elements (96 bytes).
+    /// </summary>
+    public static unsafe void FastTileBatchFillVertsPtr(
+        IntPtr destRectPtr, IntPtr originPtr, IntPtr colorsPtr,
+        IntPtr srcRectPtr, IntPtr texTLPtr, IntPtr texBRPtr,
+        float depth, float rotation, IntPtr dstVertsPtr)
+    {
+        float* d = (float*)destRectPtr;
+        float* o = (float*)originPtr;
+        uint* c = (uint*)colorsPtr;
+        float* s = (float*)srcRectPtr;
+        float* tl = (float*)texTLPtr;
+        float* br = (float*)texBRPtr;
+        float* v = (float*)dstVertsPtr;
+        uint* vu = (uint*)dstVertsPtr;
+
+        float dx = d[0], dy = d[1], dw = d[2], dh = d[3];
+        float oxS = (o[0] / s[2]) * dw;
+        float oyS = (o[1] / s[3]) * dh;
+
+        float uTL = tl[0], vTL = tl[1];
+        float uBR = br[0], vBR = br[1];
+        uint c0 = c[0], c1 = c[1], c2 = c[2], c3 = c[3];
+
+        if (rotation == 0f)
+        {
+            float px0 = dx + oxS;
+            float px1 = px0 + dw;
+            float py0 = dy + oyS;
+            float py1 = py0 + dh;
+
+            v[0] = px0;  v[1] = py0;  v[2] = depth;  vu[3] = c0;  v[4] = uTL;  v[5] = vTL;
+            v[6] = px1;  v[7] = py0;  v[8] = depth;  vu[9] = c1;  v[10] = uBR; v[11] = vTL;
+            v[12] = px0; v[13] = py1; v[14] = depth; vu[15] = c2; v[16] = uTL; v[17] = vBR;
+            v[18] = px1; v[19] = py1; v[20] = depth; vu[21] = c3; v[22] = uBR; v[23] = vBR;
+            return;
+        }
+
+        float cos = MathF.Cos(rotation);
+        float sin = MathF.Sin(rotation);
+        float ox1 = oxS + dw;
+        float oy1 = oyS + dh;
+
+        float rx0 = oxS * cos + dx;
+        float rx1 = ox1 * cos + dx;
+        float sx0 = oxS * sin + dy;
+        float sx1 = ox1 * sin + dy;
+        float msy0 = -oyS * sin;
+        float msy1 = -oy1 * sin;
+        float cy0 = oyS * cos;
+        float cy1 = oy1 * cos;
+
+        v[0]  = rx0 + msy0; v[1]  = sx0 + cy0; v[2]  = depth; vu[3]  = c0; v[4]  = uTL; v[5]  = vTL;
+        v[6]  = rx1 + msy0; v[7]  = sx1 + cy0; v[8]  = depth; vu[9]  = c1; v[10] = uBR; v[11] = vTL;
+        v[12] = rx0 + msy1; v[13] = sx0 + cy1; v[14] = depth; vu[15] = c2; v[16] = uTL; v[17] = vBR;
+        v[18] = rx1 + msy1; v[19] = sx1 + cy1; v[20] = depth; vu[21] = c3; v[22] = uBR; v[23] = vBR;
+    }
+
+    public static unsafe bool TryGetMeasureStringCache(
+        object? font, string? text, int lineSpacing, float charSpacing, IntPtr outVec2Ptr)
+    {
+        if (font == null || string.IsNullOrEmpty(text) || text.Length > MeasureCacheMaxLen || outVec2Ptr == IntPtr.Zero)
+            return false;
+
+        MeasureCacheEntry[]? cache = t_measureCache;
+        if (cache == null)
+            return false;
+
+        int hash = HashCode.Combine(
+            RuntimeHelpers.GetHashCode(font),
+            text.GetHashCode(StringComparison.Ordinal),
+            lineSpacing,
+            BitConverter.SingleToInt32Bits(charSpacing));
+        ref MeasureCacheEntry e = ref cache[hash & (MeasureCacheSize - 1)];
+        if (e.Hash == hash &&
+            ReferenceEquals(e.Font, font) &&
+            e.LineSpacing == lineSpacing &&
+            e.CharSpacing == charSpacing &&
+            string.Equals(e.Text, text, StringComparison.Ordinal))
+        {
+            float* dst = (float*)outVec2Ptr;
+            dst[0] = e.Width;
+            dst[1] = e.Height;
+            return true;
+        }
+        return false;
+    }
+
+    public static void StoreMeasureStringCache(
+        object? font, string? text, int lineSpacing, float charSpacing, float width, float height)
+    {
+        if (font == null || string.IsNullOrEmpty(text) || text.Length > MeasureCacheMaxLen)
+            return;
+
+        MeasureCacheEntry[] cache = t_measureCache ??= new MeasureCacheEntry[MeasureCacheSize];
+        int hash = HashCode.Combine(
+            RuntimeHelpers.GetHashCode(font),
+            text.GetHashCode(StringComparison.Ordinal),
+            lineSpacing,
+            BitConverter.SingleToInt32Bits(charSpacing));
+        ref MeasureCacheEntry e = ref cache[hash & (MeasureCacheSize - 1)];
+        e.Font = font;
+        e.Text = text;
+        e.Hash = hash;
+        e.LineSpacing = lineSpacing;
+        e.CharSpacing = charSpacing;
+        e.Width = width;
+        e.Height = height;
+    }
+
+    public static bool ConsumePerfDetailRequest()
+    {
+        if (!s_perfDetailPending)
+            return false;
+        s_perfDetailPending = false;
+        return true;
+    }
+
+    public static void ReportPerfDetailTimings(
+        float ltMap, float ltScan, float ltBlur,
+        float drSolid, float drNonSolid, float drWall, float drBg, float drWater,
+        float detSky, float detSurf, float detWf,
+        float detNpc, float detProj, float detPlr, float detDust,
+        float detUi, float detRPlr, float detRItm, float detRUi)
+    {
+        Console.WriteLine(
+            $"[TMLMono.PerfDetail] lt(map={ltMap:F1} sc={ltScan:F1} bl={ltBlur:F1}) " +
+            $"dr(sol={drSolid:F1} nsl={drNonSolid:F1} wl={drWall:F1} bg={drBg:F1} wt={drWater:F1}) " +
+            $"det(sky={detSky:F1} srf={detSurf:F1} wf={detWf:F1} npc={detNpc:F1} prj={detProj:F1} " +
+            $"plr={detPlr:F1} dst={detDust:F1} ui={detUi:F1} rPl={detRPlr:F1} rIt={detRItm:F1} rUi={detRUi:F1})");
+    }
+
     public static void BeginUpdateSample() => s_updateStartTs = Stopwatch.GetTimestamp();
 
     public static void EndUpdateSample()
@@ -410,6 +868,7 @@ public static class CompatStartupHelpers
                 DeferredFontCache.GetStats(out int pages, out long vramBytes, out long matCnt, out long evCnt);
                 ulong physMb = NativeGetProcessMemoryBytes() / (1024UL * 1024UL);
                 Console.WriteLine($"[TMLMono.Perf] fps={liveFps} frame={liveFrameMs}ms (upd={avgUpd:F1}ms draw={avgDraw:F1}ms) fontPages={pages} ({vramBytes / (1024 * 1024)}MB mat={matCnt} ev={evCnt}) phys={physMb}MB");
+                s_perfDetailPending = true;
             }
             catch { }
         }

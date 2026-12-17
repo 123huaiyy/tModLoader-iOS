@@ -108,6 +108,47 @@ internal static class OptimizationPatches
 
         getReader.Body.OptimizeMacros();
         Console.WriteLine("  FNA.dll: ContentManager.GetContentReaderFromXnb -> native LZ4 XNB (flags & 0x40) support added");
+
+        PatchFnaSpriteBatch(mod, helpersType);
+    }
+
+    private static void PatchFnaSpriteBatch(ModuleDefinition mod, TypeDefinition helpersType)
+    {
+        TypeDefinition? sbType = mod.GetType("Microsoft.Xna.Framework.Graphics.SpriteBatch");
+        TypeDefinition? colorType = mod.GetType("Microsoft.Xna.Framework.Color");
+        if (sbType == null || colorType == null)
+            return;
+
+        MethodDefinition? genVert = sbType.Methods.FirstOrDefault(m =>
+            m.Name == "GenerateVertexInfo" && m.Parameters.Count == 16 && m.HasBody);
+        MethodDefinition? colorGetPacked = colorType.Methods.FirstOrDefault(m =>
+            m.Name == "get_PackedValue" && m.Parameters.Count == 0);
+        MethodDefinition? fastGen = helpersType.Methods.FirstOrDefault(m =>
+            m.Name == "FastSbGenerateVertexInfo" && m.Parameters.Count == 16);
+        if (genVert == null || colorGetPacked == null || fastGen == null)
+            return;
+
+        MethodReference fastGenRef = mod.ImportReference(fastGen);
+        var body = genVert.Body;
+        body.SimplifyMacros();
+        body.Instructions.Clear();
+        body.Variables.Clear();
+        body.ExceptionHandlers.Clear();
+
+        ILProcessor il = body.GetILProcessor();
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Conv_I);
+        for (int i = 1; i <= 8; i++)
+            il.Emit(OpCodes.Ldarg, genVert.Parameters[i]);
+        il.Emit(OpCodes.Ldarga, genVert.Parameters[9]);
+        il.Emit(OpCodes.Call, colorGetPacked);
+        for (int i = 10; i <= 15; i++)
+            il.Emit(OpCodes.Ldarg, genVert.Parameters[i]);
+        il.Emit(OpCodes.Call, fastGenRef);
+        il.Emit(OpCodes.Ret);
+
+        body.OptimizeMacros();
+        Console.WriteLine("  FNA.dll: SpriteBatch.GenerateVertexInfo -> AOT ARM64 fast path (FastSbGenerateVertexInfo)");
     }
 
     public static void PatchReLogicDeferredFonts(ModuleDefinition mod, ModuleDefinition fixesMod)
@@ -254,6 +295,99 @@ internal static class OptimizationPatches
 
         internalDraw.Body.OptimizeMacros();
         Console.WriteLine("  ReLogic.dll: DynamicSpriteFontReader / InternalDraw -> lazy compressed FontPage cache active");
+
+        PatchReLogicMeasureStringCache(mod, fixesMod);
+    }
+
+    private static void PatchReLogicMeasureStringCache(ModuleDefinition mod, ModuleDefinition fixesMod)
+    {
+        TypeDefinition? helpersType = fixesMod.GetType("TMLMono.GameFixes.CompatStartupHelpers");
+        TypeDefinition? fontType = mod.GetType("ReLogic.Graphics.DynamicSpriteFont");
+        if (helpersType == null || fontType == null)
+            return;
+
+        MethodDefinition? measureStr = fontType.Methods.FirstOrDefault(m =>
+            m.Name == "MeasureString" && m.Parameters.Count == 1
+            && m.Parameters[0].ParameterType.FullName == "System.String"
+            && m.HasBody);
+        MethodDefinition? getLineSpacing = fontType.Methods.FirstOrDefault(m => m.Name == "get_LineSpacing" && m.Parameters.Count == 0);
+        MethodDefinition? getCharSpacing = fontType.Methods.FirstOrDefault(m => m.Name == "get_CharacterSpacing" && m.Parameters.Count == 0);
+        MethodDefinition? tryCache = helpersType.Methods.FirstOrDefault(m => m.Name == "TryGetMeasureStringCache" && m.Parameters.Count == 5);
+        MethodDefinition? storeCache = helpersType.Methods.FirstOrDefault(m => m.Name == "StoreMeasureStringCache" && m.Parameters.Count == 6);
+        if (measureStr == null || getLineSpacing == null || getCharSpacing == null || tryCache == null || storeCache == null)
+            return;
+
+        TypeDefinition? vec2Def = measureStr.ReturnType.Resolve();
+        FieldDefinition? vec2XDef = vec2Def?.Fields.FirstOrDefault(f => f.Name == "X");
+        FieldDefinition? vec2YDef = vec2Def?.Fields.FirstOrDefault(f => f.Name == "Y");
+        if (vec2XDef == null || vec2YDef == null)
+            return;
+
+        MethodReference tryCacheRef = mod.ImportReference(tryCache);
+        MethodReference storeCacheRef = mod.ImportReference(storeCache);
+        FieldReference vec2X = mod.ImportReference(vec2XDef);
+        FieldReference vec2Y = mod.ImportReference(vec2YDef);
+
+        var body = measureStr.Body;
+        body.SimplifyMacros();
+        body.InitLocals = true;
+        var vResult = new VariableDefinition(measureStr.ReturnType);
+        body.Variables.Add(vResult);
+
+        ILProcessor il = body.GetILProcessor();
+        List<Instruction> origRets = body.Instructions.Where(x => x.OpCode == OpCodes.Ret).ToList();
+        Instruction origFirst = body.Instructions[0];
+
+        // Mutate original Ret instructions first so branches to them cache the measured Vector2 before returning.
+        foreach (Instruction ret in origRets)
+        {
+            ret.OpCode = OpCodes.Stloc;
+            ret.Operand = vResult;
+            var storeSeq = new Instruction[]
+            {
+                il.Create(OpCodes.Ldarg_0),
+                il.Create(OpCodes.Ldarg_1),
+                il.Create(OpCodes.Ldarg_0),
+                il.Create(OpCodes.Call, getLineSpacing),
+                il.Create(OpCodes.Ldarg_0),
+                il.Create(OpCodes.Call, getCharSpacing),
+                il.Create(OpCodes.Ldloca, vResult),
+                il.Create(OpCodes.Ldfld, vec2X),
+                il.Create(OpCodes.Ldloca, vResult),
+                il.Create(OpCodes.Ldfld, vec2Y),
+                il.Create(OpCodes.Call, storeCacheRef),
+                il.Create(OpCodes.Ldloc, vResult),
+                il.Create(OpCodes.Ret),
+            };
+            Instruction prev = ret;
+            foreach (Instruction ins in storeSeq)
+            {
+                il.InsertAfter(prev, ins);
+                prev = ins;
+            }
+        }
+
+        // Fast entry check (after mutating original Ret targets so early hit return isn't touched).
+        var entrySeq = new Instruction[]
+        {
+            il.Create(OpCodes.Ldarg_0),
+            il.Create(OpCodes.Ldarg_1),
+            il.Create(OpCodes.Ldarg_0),
+            il.Create(OpCodes.Call, getLineSpacing),
+            il.Create(OpCodes.Ldarg_0),
+            il.Create(OpCodes.Call, getCharSpacing),
+            il.Create(OpCodes.Ldloca, vResult),
+            il.Create(OpCodes.Conv_I),
+            il.Create(OpCodes.Call, tryCacheRef),
+            il.Create(OpCodes.Brfalse, origFirst),
+            il.Create(OpCodes.Ldloc, vResult),
+            il.Create(OpCodes.Ret),
+        };
+        foreach (Instruction ins in entrySeq)
+            il.InsertBefore(origFirst, ins);
+
+        body.OptimizeMacros();
+        Console.WriteLine("  ReLogic.dll: DynamicSpriteFont.MeasureString(string) -> thread-local AOT measurement cache active");
     }
 
     public static void PatchTModLoaderLocalizationAndStartup(ModuleDefinition mod, ModuleDefinition fixesMod)
@@ -471,13 +605,79 @@ internal static class OptimizationPatches
             helpersType.Methods.First(m => m.Name == "OnAfterDrawMemoryCheck" && m.Parameters.Count == 0));
         PrependVoidCall(mainDraw, beginDraw);
         InsertBeforeCallOrAppend(mainDraw, "OnAfterGameDraw", onAfterDrawMem);
+        PatchPerfDetailCollector(mod, mainType, mainDraw, helpersType);
         Console.WriteLine("  tModLoader.dll: Startup heap trims + Main.Update/Draw perf & OnAfterDrawMemoryCheck hooked");
 
         // 7. FrameSkipMode.Subtle VSync jitter tolerance (prevent 60Hz CADisplayLink jitter from causing half-rate SuppressDraw)
         PatchFrameSkipSubtleTolerance(mainType);
 
-        // 8. Native/AOT fast paths for LightMap.Blur, Lighting.GetCornerColors, and Lighting.GetColor
+        // 8. Native/AOT fast paths for LightMap.Blur, Lighting.*, and TileBatch.QueueSprite
         PatchLightingFastPaths(mod, mainType, helpersType);
+        PatchTileBatchQueueSprite(mod, helpersType);
+    }
+
+    private static void PatchPerfDetailCollector(
+        ModuleDefinition mod, TypeDefinition mainType, MethodDefinition mainDraw, TypeDefinition helpersType)
+    {
+        TypeDefinition? timeLoggerType = mod.GetType("Terraria.TimeLogger");
+        if (timeLoggerType == null)
+            return;
+
+        FieldDefinition? ltTimes = timeLoggerType.Fields.FirstOrDefault(f => f.Name == "lightingTimes");
+        FieldDefinition? drTimes = timeLoggerType.Fields.FirstOrDefault(f => f.Name == "drawTimes");
+        FieldDefinition? detTimes = timeLoggerType.Fields.FirstOrDefault(f => f.Name == "detailedDrawTimes");
+        MethodDefinition? getLt = timeLoggerType.Methods.FirstOrDefault(m => m.Name == "GetLightingTime" && m.Parameters.Count == 1);
+        MethodDefinition? getDr = timeLoggerType.Methods.FirstOrDefault(m => m.Name == "GetDrawTime" && m.Parameters.Count == 1);
+        MethodDefinition? getDet = timeLoggerType.Methods.FirstOrDefault(m => m.Name == "GetDetailedDrawTime" && m.Parameters.Count == 1);
+        MethodDefinition? consumeReq = helpersType.Methods.FirstOrDefault(m => m.Name == "ConsumePerfDetailRequest" && m.Parameters.Count == 0);
+        MethodDefinition? reportTimings = helpersType.Methods.FirstOrDefault(m => m.Name == "ReportPerfDetailTimings" && m.Parameters.Count == 19);
+        if (ltTimes == null || drTimes == null || detTimes == null || getLt == null || getDr == null || getDet == null || consumeReq == null || reportTimings == null)
+            return;
+
+        foreach (FieldDefinition fd in new[] { ltTimes, drTimes, detTimes })
+            fd.Attributes = (fd.Attributes & ~FieldAttributes.FieldAccessMask) | FieldAttributes.Public;
+
+        var collector = new MethodDefinition(
+            "TMLMono_CollectPerfDetail",
+            MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.HideBySig,
+            mod.TypeSystem.Void);
+        mainType.Methods.Add(collector);
+
+        MethodReference consumeRef = mod.ImportReference(consumeReq);
+        MethodReference reportRef = mod.ImportReference(reportTimings);
+        ILProcessor il = collector.Body.GetILProcessor();
+        Instruction retSkip = il.Create(OpCodes.Ret);
+
+        il.Emit(OpCodes.Call, consumeRef);
+        il.Emit(OpCodes.Brfalse, retSkip);
+        il.Emit(OpCodes.Ldsfld, ltTimes);
+        il.Emit(OpCodes.Brfalse, retSkip);
+        il.Emit(OpCodes.Ldsfld, drTimes);
+        il.Emit(OpCodes.Brfalse, retSkip);
+        il.Emit(OpCodes.Ldsfld, detTimes);
+        il.Emit(OpCodes.Brfalse, retSkip);
+
+        foreach (int idx in new[] { 1, 3, 4 })
+        {
+            il.Emit(OpCodes.Ldc_I4, idx);
+            il.Emit(OpCodes.Call, getLt);
+        }
+        foreach (int idx in new[] { 0, 1, 2, 3, 4 })
+        {
+            il.Emit(OpCodes.Ldc_I4, idx);
+            il.Emit(OpCodes.Call, getDr);
+        }
+        foreach (int idx in new[] { 6, 8, 16, 19, 20, 21, 25, 27, 35, 36, 37 })
+        {
+            il.Emit(OpCodes.Ldc_I4, idx);
+            il.Emit(OpCodes.Call, getDet);
+        }
+        il.Emit(OpCodes.Call, reportRef);
+        il.Append(retSkip);
+        collector.Body.OptimizeMacros();
+
+        InsertBeforeCallOrAppend(mainDraw, "OnAfterGameDraw", collector);
+        Console.WriteLine("  tModLoader.dll: TimeLogger [TMLMono.PerfDetail] breakdown collector hooked into Main.Draw");
     }
 
     private static void PrependVoidCall(MethodDefinition method, MethodReference target)
@@ -711,95 +911,105 @@ internal static class OptimizationPatches
             Console.WriteLine("  tModLoader.dll: LightMap.Blur -> native ARM64 C (tml_bridge_lightmap_blur)");
         }
 
-        // 8b. Lighting.GetCornerColors -> AOT ARM64 CompatStartupHelpers.TryFastCornerColors (replaces 9 virtual calls)
+        // 8b. LightingEngine.Present / Rebuild / set_Mode -> persistent GCHandle cache sync
+        MethodDefinition? lePresent = lightEngineType.Methods.FirstOrDefault(m => m.Name == "Present" && m.Parameters.Count == 0 && m.HasBody);
+        MethodDefinition? leRebuild = lightEngineType.Methods.FirstOrDefault(m => m.Name == "Rebuild" && m.Parameters.Count == 0 && m.HasBody);
+        MethodDefinition? ltSetMode = lightingType.Methods.FirstOrDefault(m => m.Name == "set_Mode" && m.Parameters.Count == 1 && m.HasBody);
+        MethodReference syncLightRef = mod.ImportReference(helpersType.Methods.First(m => m.Name == "SyncActiveLightMap" && m.Parameters.Count == 8));
+        MethodReference clearLightRef = mod.ImportReference(helpersType.Methods.First(m => m.Name == "ClearActiveLightMap" && m.Parameters.Count == 0));
+
+        if (lePresent != null)
+        {
+            var body = lePresent.Body;
+            body.SimplifyMacros();
+            body.InitLocals = true;
+            var vMap = new VariableDefinition(lightMapType);
+            body.Variables.Add(vMap);
+            ILProcessor il = body.GetILProcessor();
+
+            foreach (Instruction ret in body.Instructions.Where(x => x.OpCode == OpCodes.Ret).ToList())
+            {
+                Instruction doClear = il.Create(OpCodes.Call, clearLightRef);
+                Instruction clearRet = il.Create(OpCodes.Ret);
+
+                ret.OpCode = OpCodes.Ldarg_0;
+                ret.Operand = null;
+
+                var tail = new Instruction[]
+                {
+                    il.Create(OpCodes.Ldfld, leActiveMap),
+                    il.Create(OpCodes.Stloc, vMap),
+                    il.Create(OpCodes.Ldloc, vMap),
+                    il.Create(OpCodes.Brfalse, doClear),
+
+                    il.Create(OpCodes.Ldarg_0),
+                    il.Create(OpCodes.Ldloc, vMap),
+                    il.Create(OpCodes.Ldfld, lmColors),
+                    il.Create(OpCodes.Ldloc, vMap),
+                    il.Create(OpCodes.Call, lmGetW),
+                    il.Create(OpCodes.Ldloc, vMap),
+                    il.Create(OpCodes.Call, lmGetH),
+                    il.Create(OpCodes.Ldarg_0),
+                    il.Create(OpCodes.Ldflda, leActiveArea),
+                    il.Create(OpCodes.Ldfld, rectX),
+                    il.Create(OpCodes.Ldarg_0),
+                    il.Create(OpCodes.Ldflda, leActiveArea),
+                    il.Create(OpCodes.Ldfld, rectY),
+                    il.Create(OpCodes.Ldarg_0),
+                    il.Create(OpCodes.Ldflda, leActiveArea),
+                    il.Create(OpCodes.Ldfld, rectW),
+                    il.Create(OpCodes.Ldarg_0),
+                    il.Create(OpCodes.Ldflda, leActiveArea),
+                    il.Create(OpCodes.Ldfld, rectH),
+                    il.Create(OpCodes.Call, syncLightRef),
+                    il.Create(OpCodes.Ret),
+
+                    doClear,
+                    clearRet,
+                };
+                Instruction prev = ret;
+                foreach (Instruction ins in tail)
+                {
+                    il.InsertAfter(prev, ins);
+                    prev = ins;
+                }
+            }
+            body.OptimizeMacros();
+            Console.WriteLine("  tModLoader.dll: LightingEngine.Present -> persistent GCHandle lightmap cache synced");
+        }
+        if (leRebuild != null)
+            AppendVoidCall(leRebuild, clearLightRef);
+        if (ltSetMode != null)
+            AppendVoidCall(ltSetMode, clearLightRef);
+
+        // 8c. Lighting.GetCornerColors -> AOT ARM64 TryFastCornerColorsCached (zero per-tile alloc/pin, direct VertexColors* write)
         MethodDefinition? getCornerColors = lightingType.Methods.FirstOrDefault(m =>
             m.Name == "GetCornerColors" && m.Parameters.Count == 4
             && m.Parameters[0].ParameterType.FullName == "System.Int32");
         MethodReference ltGetGlobalBrightness = lightingType.Methods.First(m => m.Name == "get_GlobalBrightness");
-        MethodReference fastCornerRef = mod.ImportReference(helpersType.Methods.First(m => m.Name == "TryFastCornerColors" && m.Parameters.Count == 15));
+        MethodReference fastCornerCachedRef = mod.ImportReference(helpersType.Methods.First(m => m.Name == "TryFastCornerColorsCached" && m.Parameters.Count == 5));
         FieldDefinition vcTL = vertexColorsType.Fields.First(f => f.Name == "TopLeftColor");
-        FieldDefinition vcTR = vertexColorsType.Fields.First(f => f.Name == "TopRightColor");
-        FieldDefinition vcBL = vertexColorsType.Fields.First(f => f.Name == "BottomLeftColor");
-        FieldDefinition vcBR = vertexColorsType.Fields.First(f => f.Name == "BottomRightColor");
         TypeDefinition colorDef = vcTL.FieldType.Resolve();
-        MethodReference colorSetPacked = mod.ImportReference(colorDef.Methods.First(m => m.Name == "set_PackedValue" && m.Parameters.Count == 1));
+        MethodReference colorGetPacked = mod.ImportReference(colorDef.Methods.First(m => m.Name == "get_PackedValue" && m.Parameters.Count == 0));
 
         if (getCornerColors != null && getCornerColors.HasBody)
         {
             var body = getCornerColors.Body;
             body.SimplifyMacros();
             body.InitLocals = true;
-            var vEngine = new VariableDefinition(lightEngineType);
-            var vMap = new VariableDefinition(lightMapType);
-            var vArr = new VariableDefinition(lmColors.FieldType);
-            var pColors = new VariableDefinition(new PinnedType(new ByReferenceType(vec3Type)));
-            var vC0 = new VariableDefinition(mod.TypeSystem.UInt32);
-            var vC1 = new VariableDefinition(mod.TypeSystem.UInt32);
-            var vC2 = new VariableDefinition(mod.TypeSystem.UInt32);
-            var vC3 = new VariableDefinition(mod.TypeSystem.UInt32);
+            var pVerts = new VariableDefinition(new PinnedType(new ByReferenceType(vertexColorsType)));
             var vOk = new VariableDefinition(mod.TypeSystem.Boolean);
-            body.Variables.Add(vEngine);
-            body.Variables.Add(vMap);
-            body.Variables.Add(vArr);
-            body.Variables.Add(pColors);
-            body.Variables.Add(vC0);
-            body.Variables.Add(vC1);
-            body.Variables.Add(vC2);
-            body.Variables.Add(vC3);
+            body.Variables.Add(pVerts);
             body.Variables.Add(vOk);
 
             ILProcessor il = body.GetILProcessor();
             Instruction origFirst = body.Instructions[0];
             var ins = new List<Instruction>
             {
+                il.Create(OpCodes.Ldarg_2),
+                il.Create(OpCodes.Stloc, pVerts),
+
                 il.Create(OpCodes.Ldsfld, ltActiveEngine),
-                il.Create(OpCodes.Isinst, lightEngineType),
-                il.Create(OpCodes.Stloc, vEngine),
-                il.Create(OpCodes.Ldloc, vEngine),
-                il.Create(OpCodes.Brfalse, origFirst),
-
-                il.Create(OpCodes.Ldloc, vEngine),
-                il.Create(OpCodes.Ldfld, leActiveMap),
-                il.Create(OpCodes.Stloc, vMap),
-                il.Create(OpCodes.Ldloc, vMap),
-                il.Create(OpCodes.Brfalse, origFirst),
-
-                il.Create(OpCodes.Ldloc, vMap),
-                il.Create(OpCodes.Ldfld, lmColors),
-                il.Create(OpCodes.Stloc, vArr),
-                il.Create(OpCodes.Ldloc, vArr),
-                il.Create(OpCodes.Brfalse, origFirst),
-                il.Create(OpCodes.Ldloc, vArr),
-                il.Create(OpCodes.Ldlen),
-                il.Create(OpCodes.Conv_I4),
-                il.Create(OpCodes.Brfalse, origFirst),
-
-                il.Create(OpCodes.Ldloc, vArr),
-                il.Create(OpCodes.Ldc_I4_0),
-                il.Create(OpCodes.Ldelema, vec3Type),
-                il.Create(OpCodes.Stloc, pColors),
-
-                il.Create(OpCodes.Ldloc, pColors),
-                il.Create(OpCodes.Conv_I),
-                il.Create(OpCodes.Ldloc, vArr),
-                il.Create(OpCodes.Ldlen),
-                il.Create(OpCodes.Conv_I4),
-                il.Create(OpCodes.Ldloc, vMap),
-                il.Create(OpCodes.Call, lmGetW),
-                il.Create(OpCodes.Ldloc, vMap),
-                il.Create(OpCodes.Call, lmGetH),
-                il.Create(OpCodes.Ldloc, vEngine),
-                il.Create(OpCodes.Ldflda, leActiveArea),
-                il.Create(OpCodes.Ldfld, rectX),
-                il.Create(OpCodes.Ldloc, vEngine),
-                il.Create(OpCodes.Ldflda, leActiveArea),
-                il.Create(OpCodes.Ldfld, rectY),
-                il.Create(OpCodes.Ldloc, vEngine),
-                il.Create(OpCodes.Ldflda, leActiveArea),
-                il.Create(OpCodes.Ldfld, rectW),
-                il.Create(OpCodes.Ldloc, vEngine),
-                il.Create(OpCodes.Ldflda, leActiveArea),
-                il.Create(OpCodes.Ldfld, rectH),
                 il.Create(OpCodes.Ldarg_0),
                 il.Create(OpCodes.Ldarg_1),
                 il.Create(OpCodes.Call, ltGetGlobalBrightness),
@@ -807,157 +1017,280 @@ internal static class OptimizationPatches
                 il.Create(OpCodes.Mul),
                 il.Create(OpCodes.Ldc_R4, 63.75f),
                 il.Create(OpCodes.Mul),
-                il.Create(OpCodes.Ldloca, vC0),
-                il.Create(OpCodes.Ldloca, vC1),
-                il.Create(OpCodes.Ldloca, vC2),
-                il.Create(OpCodes.Ldloca, vC3),
-                il.Create(OpCodes.Call, fastCornerRef),
+                il.Create(OpCodes.Ldloc, pVerts),
+                il.Create(OpCodes.Conv_I),
+                il.Create(OpCodes.Call, fastCornerCachedRef),
                 il.Create(OpCodes.Stloc, vOk),
 
                 il.Create(OpCodes.Ldc_I4_0),
                 il.Create(OpCodes.Conv_U),
-                il.Create(OpCodes.Stloc, pColors),
+                il.Create(OpCodes.Stloc, pVerts),
 
                 il.Create(OpCodes.Ldloc, vOk),
                 il.Create(OpCodes.Brfalse, origFirst),
-
-                il.Create(OpCodes.Ldarg_2),
-                il.Create(OpCodes.Ldflda, vcTL),
-                il.Create(OpCodes.Ldloc, vC0),
-                il.Create(OpCodes.Call, colorSetPacked),
-
-                il.Create(OpCodes.Ldarg_2),
-                il.Create(OpCodes.Ldflda, vcTR),
-                il.Create(OpCodes.Ldloc, vC1),
-                il.Create(OpCodes.Call, colorSetPacked),
-
-                il.Create(OpCodes.Ldarg_2),
-                il.Create(OpCodes.Ldflda, vcBL),
-                il.Create(OpCodes.Ldloc, vC2),
-                il.Create(OpCodes.Call, colorSetPacked),
-
-                il.Create(OpCodes.Ldarg_2),
-                il.Create(OpCodes.Ldflda, vcBR),
-                il.Create(OpCodes.Ldloc, vC3),
-                il.Create(OpCodes.Call, colorSetPacked),
                 il.Create(OpCodes.Ret),
             };
             foreach (Instruction i in ins) il.InsertBefore(origFirst, i);
             body.OptimizeMacros();
-            Console.WriteLine("  tModLoader.dll: Lighting.GetCornerColors -> AOT ARM64 fast path (TryFastCornerColors)");
+            Console.WriteLine("  tModLoader.dll: Lighting.GetCornerColors -> AOT cached fast path (TryFastCornerColorsCached)");
         }
 
-        // 8c. Lighting.GetColor(int, int) -> AOT ARM64 CompatStartupHelpers.TryFastGetColorPacked
-        MethodDefinition? getColor2 = lightingType.Methods.FirstOrDefault(m =>
+        // 8d. All 4 Lighting.GetColor overloads -> AOT cached lightmap fast paths
+        FieldDefinition mainGameMenu = mainType.Fields.First(f => f.Name == "gameMenu");
+        MethodReference fastGetColorCachedRef = mod.ImportReference(helpersType.Methods.First(m => m.Name == "TryFastGetColorCached" && m.Parameters.Count == 5));
+        MethodReference fastGetColorTintedRef = mod.ImportReference(helpersType.Methods.First(m => m.Name == "TryFastGetColorTintedCached" && m.Parameters.Count == 7));
+        TypeReference colorRef = mod.ImportReference(colorDef);
+
+        void PatchGetColorUntinted(MethodDefinition m, FieldReference? ptX, FieldReference? ptY)
+        {
+            var body = m.Body;
+            body.SimplifyMacros();
+            body.InitLocals = true;
+            var vOutColor = new VariableDefinition(colorRef);
+            body.Variables.Add(vOutColor);
+            ILProcessor il = body.GetILProcessor();
+            Instruction origFirst = body.Instructions[0];
+            var seq = new List<Instruction>
+            {
+                il.Create(OpCodes.Ldsfld, mainGameMenu),
+                il.Create(OpCodes.Brtrue, origFirst),
+                il.Create(OpCodes.Ldsfld, ltActiveEngine),
+            };
+            if (ptX != null && ptY != null)
+            {
+                seq.Add(il.Create(OpCodes.Ldarga, m.Parameters[0]));
+                seq.Add(il.Create(OpCodes.Ldfld, ptX));
+                seq.Add(il.Create(OpCodes.Ldarga, m.Parameters[0]));
+                seq.Add(il.Create(OpCodes.Ldfld, ptY));
+            }
+            else
+            {
+                seq.Add(il.Create(OpCodes.Ldarg_0));
+                seq.Add(il.Create(OpCodes.Ldarg_1));
+            }
+            seq.AddRange(new[]
+            {
+                il.Create(OpCodes.Call, ltGetGlobalBrightness),
+                il.Create(OpCodes.Ldc_R4, 255f),
+                il.Create(OpCodes.Mul),
+                il.Create(OpCodes.Ldloca, vOutColor),
+                il.Create(OpCodes.Conv_I),
+                il.Create(OpCodes.Call, fastGetColorCachedRef),
+                il.Create(OpCodes.Brfalse, origFirst),
+                il.Create(OpCodes.Ldloc, vOutColor),
+                il.Create(OpCodes.Ret),
+            });
+            foreach (Instruction i in seq) il.InsertBefore(origFirst, i);
+            body.OptimizeMacros();
+        }
+
+        void PatchGetColorTinted(MethodDefinition m, FieldReference? ptX, FieldReference? ptY)
+        {
+            var body = m.Body;
+            body.SimplifyMacros();
+            body.InitLocals = true;
+            var vOutColor = new VariableDefinition(colorRef);
+            body.Variables.Add(vOutColor);
+            ILProcessor il = body.GetILProcessor();
+            Instruction origFirst = body.Instructions[0];
+            var seq = new List<Instruction>
+            {
+                il.Create(OpCodes.Ldsfld, mainGameMenu),
+                il.Create(OpCodes.Brtrue, origFirst),
+                il.Create(OpCodes.Ldsfld, ltActiveEngine),
+            };
+            ParameterDefinition colorParam;
+            if (ptX != null && ptY != null)
+            {
+                seq.Add(il.Create(OpCodes.Ldarga, m.Parameters[0]));
+                seq.Add(il.Create(OpCodes.Ldfld, ptX));
+                seq.Add(il.Create(OpCodes.Ldarga, m.Parameters[0]));
+                seq.Add(il.Create(OpCodes.Ldfld, ptY));
+                colorParam = m.Parameters[1];
+            }
+            else
+            {
+                seq.Add(il.Create(OpCodes.Ldarg_0));
+                seq.Add(il.Create(OpCodes.Ldarg_1));
+                colorParam = m.Parameters[2];
+            }
+            seq.AddRange(new[]
+            {
+                il.Create(OpCodes.Ldarga, colorParam),
+                il.Create(OpCodes.Call, colorGetPacked),
+                il.Create(OpCodes.Ldc_R4, 1f),
+                il.Create(OpCodes.Ldc_I4_0),
+                il.Create(OpCodes.Ldloca, vOutColor),
+                il.Create(OpCodes.Conv_I),
+                il.Create(OpCodes.Call, fastGetColorTintedRef),
+                il.Create(OpCodes.Brfalse, origFirst),
+                il.Create(OpCodes.Ldloc, vOutColor),
+                il.Create(OpCodes.Ret),
+            });
+            foreach (Instruction i in seq) il.InsertBefore(origFirst, i);
+            body.OptimizeMacros();
+        }
+
+        MethodDefinition? getColorInt2 = lightingType.Methods.FirstOrDefault(m =>
             m.Name == "GetColor" && m.Parameters.Count == 2
             && m.Parameters[0].ParameterType.FullName == "System.Int32"
             && m.Parameters[1].ParameterType.FullName == "System.Int32"
             && m.HasBody);
-        FieldDefinition mainGameMenu = mainType.Fields.First(f => f.Name == "gameMenu");
-        MethodReference fastGetColorRef = mod.ImportReference(helpersType.Methods.First(m => m.Name == "TryFastGetColorPacked" && m.Parameters.Count == 12));
-        if (getColor2 != null)
+        MethodDefinition? getColorPt1 = lightingType.Methods.FirstOrDefault(m =>
+            m.Name == "GetColor" && m.Parameters.Count == 1
+            && m.Parameters[0].ParameterType.FullName == "Microsoft.Xna.Framework.Point"
+            && m.HasBody);
+        MethodDefinition? getColorInt2Col = lightingType.Methods.FirstOrDefault(m =>
+            m.Name == "GetColor" && m.Parameters.Count == 3
+            && m.Parameters[0].ParameterType.FullName == "System.Int32"
+            && m.Parameters[1].ParameterType.FullName == "System.Int32"
+            && m.Parameters[2].ParameterType.FullName == "Microsoft.Xna.Framework.Color"
+            && m.HasBody);
+        MethodDefinition? getColorPtCol = lightingType.Methods.FirstOrDefault(m =>
+            m.Name == "GetColor" && m.Parameters.Count == 2
+            && m.Parameters[0].ParameterType.FullName == "Microsoft.Xna.Framework.Point"
+            && m.Parameters[1].ParameterType.FullName == "Microsoft.Xna.Framework.Color"
+            && m.HasBody);
+
+        if (getColorInt2 != null)
+            PatchGetColorUntinted(getColorInt2, null, null);
+        if (getColorInt2Col != null)
+            PatchGetColorTinted(getColorInt2Col, null, null);
+
+        if (getColorPt1 != null || getColorPtCol != null)
         {
-            var body = getColor2.Body;
-            body.SimplifyMacros();
-            body.InitLocals = true;
-            var vEngine = new VariableDefinition(lightEngineType);
-            var vMap = new VariableDefinition(lightMapType);
-            var vArr = new VariableDefinition(lmColors.FieldType);
-            var pColors = new VariableDefinition(new PinnedType(new ByReferenceType(vec3Type)));
-            var vPacked = new VariableDefinition(mod.TypeSystem.UInt32);
-            var vOk = new VariableDefinition(mod.TypeSystem.Boolean);
-            var vOutColor = new VariableDefinition(mod.ImportReference(colorDef));
-            body.Variables.Add(vEngine);
-            body.Variables.Add(vMap);
-            body.Variables.Add(vArr);
-            body.Variables.Add(pColors);
-            body.Variables.Add(vPacked);
-            body.Variables.Add(vOk);
-            body.Variables.Add(vOutColor);
-
-            ILProcessor il = body.GetILProcessor();
-            Instruction origFirst = body.Instructions[0];
-            var ins = new List<Instruction>
+            TypeDefinition? ptDef = (getColorPt1 ?? getColorPtCol)!.Parameters[0].ParameterType.Resolve();
+            FieldDefinition? ptXDef = ptDef?.Fields.FirstOrDefault(f => f.Name == "X");
+            FieldDefinition? ptYDef = ptDef?.Fields.FirstOrDefault(f => f.Name == "Y");
+            if (ptXDef != null && ptYDef != null)
             {
-                il.Create(OpCodes.Ldsfld, mainGameMenu),
-                il.Create(OpCodes.Brtrue, origFirst),
-
-                il.Create(OpCodes.Ldsfld, ltActiveEngine),
-                il.Create(OpCodes.Isinst, lightEngineType),
-                il.Create(OpCodes.Stloc, vEngine),
-                il.Create(OpCodes.Ldloc, vEngine),
-                il.Create(OpCodes.Brfalse, origFirst),
-
-                il.Create(OpCodes.Ldloc, vEngine),
-                il.Create(OpCodes.Ldfld, leActiveMap),
-                il.Create(OpCodes.Stloc, vMap),
-                il.Create(OpCodes.Ldloc, vMap),
-                il.Create(OpCodes.Brfalse, origFirst),
-
-                il.Create(OpCodes.Ldloc, vMap),
-                il.Create(OpCodes.Ldfld, lmColors),
-                il.Create(OpCodes.Stloc, vArr),
-                il.Create(OpCodes.Ldloc, vArr),
-                il.Create(OpCodes.Brfalse, origFirst),
-                il.Create(OpCodes.Ldloc, vArr),
-                il.Create(OpCodes.Ldlen),
-                il.Create(OpCodes.Conv_I4),
-                il.Create(OpCodes.Brfalse, origFirst),
-
-                il.Create(OpCodes.Ldloc, vArr),
-                il.Create(OpCodes.Ldc_I4_0),
-                il.Create(OpCodes.Ldelema, vec3Type),
-                il.Create(OpCodes.Stloc, pColors),
-
-                il.Create(OpCodes.Ldloc, pColors),
-                il.Create(OpCodes.Conv_I),
-                il.Create(OpCodes.Ldloc, vArr),
-                il.Create(OpCodes.Ldlen),
-                il.Create(OpCodes.Conv_I4),
-                il.Create(OpCodes.Ldloc, vMap),
-                il.Create(OpCodes.Call, lmGetW),
-                il.Create(OpCodes.Ldloc, vMap),
-                il.Create(OpCodes.Call, lmGetH),
-                il.Create(OpCodes.Ldloc, vEngine),
-                il.Create(OpCodes.Ldflda, leActiveArea),
-                il.Create(OpCodes.Ldfld, rectX),
-                il.Create(OpCodes.Ldloc, vEngine),
-                il.Create(OpCodes.Ldflda, leActiveArea),
-                il.Create(OpCodes.Ldfld, rectY),
-                il.Create(OpCodes.Ldloc, vEngine),
-                il.Create(OpCodes.Ldflda, leActiveArea),
-                il.Create(OpCodes.Ldfld, rectW),
-                il.Create(OpCodes.Ldloc, vEngine),
-                il.Create(OpCodes.Ldflda, leActiveArea),
-                il.Create(OpCodes.Ldfld, rectH),
-                il.Create(OpCodes.Ldarg_0),
-                il.Create(OpCodes.Ldarg_1),
-                il.Create(OpCodes.Call, ltGetGlobalBrightness),
-                il.Create(OpCodes.Ldc_R4, 255f),
-                il.Create(OpCodes.Mul),
-                il.Create(OpCodes.Ldloca, vPacked),
-                il.Create(OpCodes.Call, fastGetColorRef),
-                il.Create(OpCodes.Stloc, vOk),
-
-                il.Create(OpCodes.Ldc_I4_0),
-                il.Create(OpCodes.Conv_U),
-                il.Create(OpCodes.Stloc, pColors),
-
-                il.Create(OpCodes.Ldloc, vOk),
-                il.Create(OpCodes.Brfalse, origFirst),
-
-                il.Create(OpCodes.Ldloca, vOutColor),
-                il.Create(OpCodes.Initobj, mod.ImportReference(colorDef)),
-                il.Create(OpCodes.Ldloca, vOutColor),
-                il.Create(OpCodes.Ldloc, vPacked),
-                il.Create(OpCodes.Call, colorSetPacked),
-                il.Create(OpCodes.Ldloc, vOutColor),
-                il.Create(OpCodes.Ret),
-            };
-            foreach (Instruction i in ins) il.InsertBefore(origFirst, i);
-            body.OptimizeMacros();
-            Console.WriteLine("  tModLoader.dll: Lighting.GetColor(x, y) -> AOT ARM64 fast path (TryFastGetColorPacked)");
+                FieldReference ptX = mod.ImportReference(ptXDef);
+                FieldReference ptY = mod.ImportReference(ptYDef);
+                if (getColorPt1 != null) PatchGetColorUntinted(getColorPt1, ptX, ptY);
+                if (getColorPtCol != null) PatchGetColorTinted(getColorPtCol, ptX, ptY);
+            }
         }
+        Console.WriteLine("  tModLoader.dll: Lighting.GetColor (int,int)/(Point)/(+Color) -> AOT cached fast paths active");
+    }
+
+    private static void PatchTileBatchQueueSprite(ModuleDefinition mod, TypeDefinition helpersType)
+    {
+        TypeDefinition? tileBatchType = mod.GetType("Terraria.Graphics.TileBatch");
+        TypeDefinition? bdgType = tileBatchType?.NestedTypes.FirstOrDefault(n => n.Name == "BatchDrawGroup");
+        if (tileBatchType == null || bdgType == null)
+            return;
+
+        MethodDefinition? queueSprite = tileBatchType.Methods.FirstOrDefault(m =>
+            m.Name == "QueueSprite" && m.Parameters.Count == 9 && m.HasBody);
+        MethodDefinition? fastFill = helpersType.Methods.FirstOrDefault(m =>
+            m.Name == "FastTileBatchFillVertsPtr" && m.Parameters.Count == 9);
+        if (queueSprite == null || fastFill == null)
+            return;
+
+        FieldDefinition? bdgListFld = tileBatchType.Fields.FirstOrDefault(f => f.Name == "_batchDrawGroups");
+        FieldDefinition? bdgIdxFld = tileBatchType.Fields.FirstOrDefault(f => f.Name == "_lastBatchDrawGroupIndex");
+        FieldDefinition? vArrFld = bdgType.Fields.FirstOrDefault(f => f.Name == "VertexArray");
+        FieldDefinition? sprCountFld = bdgType.Fields.FirstOrDefault(f => f.Name == "SpriteCount");
+        MethodDefinition? getVertCount = bdgType.Methods.FirstOrDefault(m => m.Name == "get_VertexCount" && m.Parameters.Count == 0);
+        if (bdgListFld == null || bdgIdxFld == null || vArrFld == null || sprCountFld == null || getVertCount == null)
+            return;
+
+        var body = queueSprite.Body;
+        body.SimplifyMacros();
+        body.InitLocals = true;
+
+        Instruction? updateCall = body.Instructions.FirstOrDefault(x =>
+            x.OpCode == OpCodes.Call && x.Operand is MethodReference mr && mr.Name == "UpdateCurrentBatchDraw");
+        Instruction? listGetItemCall = body.Instructions.FirstOrDefault(x =>
+            x.OpCode == OpCodes.Callvirt && x.Operand is MethodReference mr && mr.Name == "get_Item");
+        if (updateCall == null || listGetItemCall?.Operand is not MethodReference listGetItemRef || updateCall.Next == null)
+        {
+            body.OptimizeMacros();
+            return;
+        }
+
+        TypeReference vElemType = ((ArrayType)vArrFld.FieldType).ElementType;
+        var vGroup = new VariableDefinition(bdgType);
+        var vArr = new VariableDefinition(vArrFld.FieldType);
+        var vStart = new VariableDefinition(mod.TypeSystem.Int32);
+        var pVerts = new VariableDefinition(new PinnedType(new ByReferenceType(vElemType)));
+        body.Variables.Add(vGroup);
+        body.Variables.Add(vArr);
+        body.Variables.Add(vStart);
+        body.Variables.Add(pVerts);
+
+        MethodReference fastFillRef = mod.ImportReference(fastFill);
+        ILProcessor il = body.GetILProcessor();
+        Instruction fallback = updateCall.Next;
+
+        var ins = new Instruction[]
+        {
+            il.Create(OpCodes.Ldarg_0),
+            il.Create(OpCodes.Ldfld, bdgListFld),
+            il.Create(OpCodes.Ldarg_0),
+            il.Create(OpCodes.Ldfld, bdgIdxFld),
+            il.Create(OpCodes.Callvirt, listGetItemRef),
+            il.Create(OpCodes.Stloc, vGroup),
+            il.Create(OpCodes.Ldloc, vGroup),
+            il.Create(OpCodes.Brfalse, fallback),
+
+            il.Create(OpCodes.Ldloc, vGroup),
+            il.Create(OpCodes.Ldfld, vArrFld),
+            il.Create(OpCodes.Stloc, vArr),
+            il.Create(OpCodes.Ldloc, vArr),
+            il.Create(OpCodes.Brfalse, fallback),
+
+            il.Create(OpCodes.Ldloc, vGroup),
+            il.Create(OpCodes.Callvirt, getVertCount),
+            il.Create(OpCodes.Stloc, vStart),
+            il.Create(OpCodes.Ldloc, vStart),
+            il.Create(OpCodes.Ldc_I4_4),
+            il.Create(OpCodes.Add),
+            il.Create(OpCodes.Ldloc, vArr),
+            il.Create(OpCodes.Ldlen),
+            il.Create(OpCodes.Conv_I4),
+            il.Create(OpCodes.Bgt, fallback),
+
+            il.Create(OpCodes.Ldloc, vArr),
+            il.Create(OpCodes.Ldloc, vStart),
+            il.Create(OpCodes.Ldelema, vElemType),
+            il.Create(OpCodes.Stloc, pVerts),
+
+            il.Create(OpCodes.Ldarga, queueSprite.Parameters[0]),
+            il.Create(OpCodes.Conv_I),
+            il.Create(OpCodes.Ldarga, queueSprite.Parameters[1]),
+            il.Create(OpCodes.Conv_I),
+            il.Create(OpCodes.Ldarga, queueSprite.Parameters[2]),
+            il.Create(OpCodes.Conv_I),
+            il.Create(OpCodes.Ldarga, queueSprite.Parameters[3]),
+            il.Create(OpCodes.Conv_I),
+            il.Create(OpCodes.Ldarga, queueSprite.Parameters[4]),
+            il.Create(OpCodes.Conv_I),
+            il.Create(OpCodes.Ldarga, queueSprite.Parameters[5]),
+            il.Create(OpCodes.Conv_I),
+            il.Create(OpCodes.Ldarg, queueSprite.Parameters[7]),
+            il.Create(OpCodes.Ldarg, queueSprite.Parameters[8]),
+            il.Create(OpCodes.Ldloc, pVerts),
+            il.Create(OpCodes.Conv_I),
+            il.Create(OpCodes.Call, fastFillRef),
+
+            il.Create(OpCodes.Ldc_I4_0),
+            il.Create(OpCodes.Conv_U),
+            il.Create(OpCodes.Stloc, pVerts),
+
+            il.Create(OpCodes.Ldloc, vGroup),
+            il.Create(OpCodes.Dup),
+            il.Create(OpCodes.Ldfld, sprCountFld),
+            il.Create(OpCodes.Ldc_I4_1),
+            il.Create(OpCodes.Add),
+            il.Create(OpCodes.Stfld, sprCountFld),
+            il.Create(OpCodes.Ret),
+        };
+        foreach (Instruction i in ins)
+            il.InsertBefore(fallback, i);
+
+        body.OptimizeMacros();
+        Console.WriteLine("  tModLoader.dll: TileBatch.QueueSprite -> AOT ARM64 vertex packing (FastTileBatchFillVertsPtr)");
     }
 
     private static void AppendTrim(MethodDefinition method, MethodReference trimRef, string stageName)

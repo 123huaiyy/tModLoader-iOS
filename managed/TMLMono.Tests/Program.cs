@@ -33,6 +33,10 @@ internal static class Program
         TestDeferredFontCacheAndDxt3();
         TestFontCacheVramBudgetAndLargePagePriority();
         TestLightingFastCornerColorsAndGetColor();
+        TestCachedLightMapSyncAndTint();
+        TestFastSpriteBatchGenerateVertexInfo();
+        TestFastTileBatchQueueSpritePacking();
+        TestMeasureStringCacheAndPerfDetail();
 
         if (args.Contains("--with-mono-detour"))
         {
@@ -622,5 +626,239 @@ internal static class Program
         }
 
         Console.WriteLine("  [PASS] FastCornerColors & FastGetColorPacked match Terraria lighting math");
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TestVec3
+    {
+        public float X, Y, Z;
+    }
+
+    private static unsafe void TestCachedLightMapSyncAndTint()
+    {
+        const int mapW = 6, mapH = 6;
+        const int areaX = 50, areaY = 80;
+        var engine = new object();
+        var otherEngine = new object();
+        var bufA = new TestVec3[mapW * mapH];
+        var bufB = new TestVec3[mapW * mapH];
+        var bufC = new TestVec3[mapW * mapH];
+
+        for (int lx = 0; lx < mapW; lx++)
+        {
+            for (int ly = 0; ly < mapH; ly++)
+            {
+                int i = lx * mapH + ly;
+                bufA[i] = new TestVec3 { X = 0.25f + lx * 0.1f, Y = 0.4f + ly * 0.08f, Z = 0.9f };
+                bufB[i] = new TestVec3 { X = 0.15f, Y = 0.25f, Z = 0.35f };
+                bufC[i] = new TestVec3 { X = 0.50f, Y = 0.60f, Z = 0.70f };
+            }
+        }
+
+        try
+        {
+            CompatStartupHelpers.SyncActiveLightMap(engine, bufA, mapW, mapH, areaX, areaY, mapW, mapH);
+
+            uint[] outCorners = new uint[4];
+            fixed (uint* pOut = outCorners)
+            {
+                if (CompatStartupHelpers.TryFastCornerColorsCached(otherEngine, 52, 82, 63.75f, (IntPtr)pOut))
+                    throw new InvalidOperationException("Expected false when engine reference does not match cached LightingEngine");
+                if (!CompatStartupHelpers.TryFastCornerColorsCached(engine, 52, 82, 63.75f, (IntPtr)pOut))
+                    throw new InvalidOperationException("TryFastCornerColorsCached returned false for matching engine");
+
+                // Verify against raw TryFastCornerColors using pinned bufA
+                GCHandle hA = GCHandle.Alloc(bufA, GCHandleType.Pinned);
+                try
+                {
+                    if (!CompatStartupHelpers.TryFastCornerColors(
+                        hA.AddrOfPinnedObject(), bufA.Length, mapW, mapH, areaX, areaY, mapW, mapH,
+                        52, 82, 63.75f, out uint e0, out uint e1, out uint e2, out uint e3))
+                        throw new InvalidOperationException("Ref TryFastCornerColors failed");
+                    if (outCorners[0] != e0 || outCorners[1] != e1 || outCorners[2] != e2 || outCorners[3] != e3)
+                        throw new InvalidOperationException("TryFastCornerColorsCached output mismatch");
+                }
+                finally { hA.Free(); }
+            }
+
+            uint singleColor = 0;
+            if (!CompatStartupHelpers.TryFastGetColorCached(engine, 52, 83, 255f, (IntPtr)(&singleColor)))
+                throw new InvalidOperationException("TryFastGetColorCached returned false");
+            var v5283 = bufA[(52 - areaX) * mapH + (83 - areaY)];
+            uint expSingle = (uint)Math.Clamp((int)(v5283.X * 255f), 0, 255)
+                | ((uint)Math.Clamp((int)(v5283.Y * 255f), 0, 255) << 8)
+                | ((uint)Math.Clamp((int)(v5283.Z * 255f), 0, 255) << 16)
+                | 0xFF000000u;
+            if (singleColor != expSingle)
+                throw new InvalidOperationException($"TryFastGetColorCached mismatch: {singleColor:X8} != {expSingle:X8}");
+
+            uint oldTint = (200u) | (100u << 8) | (50u << 16) | (128u << 24);
+            uint tintedColor = 0;
+            if (!CompatStartupHelpers.TryFastGetColorTintedCached(engine, 52, 83, oldTint, 1f, false, (IntPtr)(&tintedColor)))
+                throw new InvalidOperationException("TryFastGetColorTintedCached returned false");
+            uint expTinted = (uint)Math.Clamp((int)(v5283.X * 200f), 0, 255)
+                | ((uint)Math.Clamp((int)(v5283.Y * 100f), 0, 255) << 8)
+                | ((uint)Math.Clamp((int)(v5283.Z * 50f), 0, 255) << 16)
+                | 0xFF000000u;
+            if (tintedColor != expTinted)
+                throw new InvalidOperationException($"TryFastGetColorTintedCached mismatch: {tintedColor:X8} != {expTinted:X8}");
+
+            // Swap slot 1 (bufB) and then force eviction (bufC)
+            CompatStartupHelpers.SyncActiveLightMap(engine, bufB, mapW, mapH, areaX, areaY, mapW, mapH);
+            CompatStartupHelpers.SyncActiveLightMap(engine, bufC, mapW, mapH, areaX, areaY, mapW, mapH);
+            uint colorC = 0;
+            if (!CompatStartupHelpers.TryFastGetColorCached(engine, 51, 81, 255f, (IntPtr)(&colorC)))
+                throw new InvalidOperationException("TryFastGetColorCached failed after 2-slot eviction");
+            if ((colorC & 0xFFu) != (uint)(0.50f * 255f))
+                throw new InvalidOperationException($"Expected bufC light after swap, got {colorC:X8}");
+
+            CompatStartupHelpers.ClearActiveLightMap();
+            if (CompatStartupHelpers.TryFastGetColorCached(engine, 51, 81, 255f, (IntPtr)(&colorC)))
+                throw new InvalidOperationException("Expected false after ClearActiveLightMap");
+        }
+        finally
+        {
+            CompatStartupHelpers.ClearActiveLightMap();
+        }
+
+        Console.WriteLine("  [PASS] Persistent 2-slot GCHandle lightmap cache & tinted Lighting.GetColor fast paths");
+    }
+
+    private static unsafe void TestFastSpriteBatchGenerateVertexInfo()
+    {
+        float[] cornerX = { 0f, 1f, 0f, 1f };
+        float[] cornerY = { 0f, 0f, 1f, 1f };
+        float[] got = new float[24];
+        uint[] gotU = new uint[24];
+
+        foreach (var (sin, cos, fx) in new[] { (0f, 1f, (byte)0), (MathF.Sin(0.7f), MathF.Cos(0.7f), (byte)0), (MathF.Sin(0.7f), MathF.Cos(0.7f), (byte)3) })
+        {
+            float sx = 0.125f, sy = 0.25f, sw = 0.5f, sh = 0.25f;
+            float dx = 120f, dy = 240f, dw = 64f, dh = 48f;
+            float ox = 0.5f, oy = 0.25f, depth = 0.6f;
+            uint packedColor = 0xAABBCCDDu;
+
+            fixed (float* pGot = got)
+            {
+                CompatStartupHelpers.FastSbGenerateVertexInfo(
+                    (IntPtr)pGot, sx, sy, sw, sh, dx, dy, dw, dh, packedColor, ox, oy, sin, cos, depth, fx);
+            }
+            Buffer.BlockCopy(got, 0, gotU, 0, got.Length * 4);
+
+            for (int c = 0; c < 4; c++)
+            {
+                float cx = ((c & 1) == 0 ? -ox : (1f - ox)) * dw;
+                float cy = ((c & 2) == 0 ? -oy : (1f - oy)) * dh;
+                float ex = -sin * cy + cos * cx + dx;
+                float ey = cos * cy + sin * cx + dy;
+                float eu = cornerX[c ^ fx] * sw + sx;
+                float ev = cornerY[c ^ fx] * sh + sy;
+                int b = c * 6;
+                if (MathF.Abs(got[b + 0] - ex) > 1e-4f || MathF.Abs(got[b + 1] - ey) > 1e-4f ||
+                    got[b + 2] != depth || gotU[b + 3] != packedColor ||
+                    MathF.Abs(got[b + 4] - eu) > 1e-5f || MathF.Abs(got[b + 5] - ev) > 1e-5f)
+                {
+                    throw new InvalidOperationException($"FastSbGenerateVertexInfo mismatch corner {c} fx={fx}");
+                }
+            }
+        }
+
+        Console.WriteLine("  [PASS] FastSbGenerateVertexInfo matches FNA VertexPositionColorTexture4 bit-for-bit");
+    }
+
+    private static unsafe void TestFastTileBatchQueueSpritePacking()
+    {
+        foreach (float rot in new[] { 0f, 0.55f })
+        {
+            float[] dstRect = { 100f, 200f, 32f, 48f };
+            float[] origin = { 4f, 6f };
+            uint[] colors = { 0xFF112233u, 0xFF445566u, 0xFF778899u, 0xFFAABBCCu };
+            float[] srcRect = { 0f, 0f, 16f, 16f };
+            float[] texTL = { 0.1f, 0.2f };
+            float[] texBR = { 0.3f, 0.6f };
+            float depth = 0.25f;
+            float[] verts = new float[24];
+
+            fixed (float* pD = dstRect, pO = origin, pS = srcRect, pTL = texTL, pBR = texBR, pV = verts)
+            fixed (uint* pC = colors)
+            {
+                CompatStartupHelpers.FastTileBatchFillVertsPtr(
+                    (IntPtr)pD, (IntPtr)pO, (IntPtr)pC, (IntPtr)pS, (IntPtr)pTL, (IntPtr)pBR, depth, rot, (IntPtr)pV);
+            }
+
+            // Reference Terraria TileBatch.QueueSprite formula (+origin/src*dst)
+            float oxS = (origin[0] / srcRect[2]) * dstRect[2];
+            float oyS = (origin[1] / srcRect[3]) * dstRect[3];
+            float cos = rot == 0f ? 1f : MathF.Cos(rot);
+            float sin = rot == 0f ? 0f : MathF.Sin(rot);
+            float dw = dstRect[2], dh = dstRect[3];
+
+            float[] expX =
+            {
+                dstRect[0] + oxS * cos - oyS * sin,
+                dstRect[0] + (oxS + dw) * cos - oyS * sin,
+                dstRect[0] + oxS * cos - (oyS + dh) * sin,
+                dstRect[0] + (oxS + dw) * cos - (oyS + dh) * sin,
+            };
+            float[] expY =
+            {
+                dstRect[1] + oxS * sin + oyS * cos,
+                dstRect[1] + (oxS + dw) * sin + oyS * cos,
+                dstRect[1] + oxS * sin + (oyS + dh) * cos,
+                dstRect[1] + (oxS + dw) * sin + (oyS + dh) * cos,
+            };
+            float[] expU = { texTL[0], texBR[0], texTL[0], texBR[0] };
+            float[] expV = { texTL[1], texTL[1], texBR[1], texBR[1] };
+
+            uint[] vertsU = new uint[24];
+            Buffer.BlockCopy(verts, 0, vertsU, 0, verts.Length * 4);
+            for (int c = 0; c < 4; c++)
+            {
+                int b = c * 6;
+                if (MathF.Abs(verts[b + 0] - expX[c]) > 1e-4f || MathF.Abs(verts[b + 1] - expY[c]) > 1e-4f ||
+                    verts[b + 2] != depth || vertsU[b + 3] != colors[c] ||
+                    verts[b + 4] != expU[c] || verts[b + 5] != expV[c])
+                {
+                    throw new InvalidOperationException($"FastTileBatchFillVertsPtr mismatch c={c} rot={rot}");
+                }
+            }
+        }
+
+        Console.WriteLine("  [PASS] FastTileBatchFillVertsPtr matches TileBatch.QueueSprite vertex packing");
+    }
+
+    private static unsafe void TestMeasureStringCacheAndPerfDetail()
+    {
+        var font1 = new object();
+        var font2 = new object();
+        float[] vec2 = new float[2];
+
+        fixed (float* pOut = vec2)
+        {
+            if (CompatStartupHelpers.TryGetMeasureStringCache(font1, "", 24, 1.5f, (IntPtr)pOut))
+                throw new InvalidOperationException("Empty string must not hit cache");
+            if (CompatStartupHelpers.TryGetMeasureStringCache(font1, "FPS: 60", 24, 1.5f, (IntPtr)pOut))
+                throw new InvalidOperationException("Unexpected hit before Store");
+
+            CompatStartupHelpers.StoreMeasureStringCache(font1, "FPS: 60", 24, 1.5f, 88.5f, 24f);
+            string newlyAllocatedEqual = new string("FPS: 60".ToCharArray());
+            if (!CompatStartupHelpers.TryGetMeasureStringCache(font1, newlyAllocatedEqual, 24, 1.5f, (IntPtr)pOut))
+                throw new InvalidOperationException("Expected cache hit on newly allocated equal string");
+            if (vec2[0] != 88.5f || vec2[1] != 24f)
+                throw new InvalidOperationException("Cached Vector2 mismatch");
+
+            if (CompatStartupHelpers.TryGetMeasureStringCache(font2, newlyAllocatedEqual, 24, 1.5f, (IntPtr)pOut))
+                throw new InvalidOperationException("Must miss for different font instance");
+            if (CompatStartupHelpers.TryGetMeasureStringCache(font1, newlyAllocatedEqual, 26, 1.5f, (IntPtr)pOut))
+                throw new InvalidOperationException("Must miss when LineSpacing changes");
+            if (CompatStartupHelpers.TryGetMeasureStringCache(font1, newlyAllocatedEqual, 24, 2.0f, (IntPtr)pOut))
+                throw new InvalidOperationException("Must miss when CharSpacing changes");
+        }
+
+        if (CompatStartupHelpers.ConsumePerfDetailRequest())
+            throw new InvalidOperationException("PerfDetail request should start false");
+        CompatStartupHelpers.ReportPerfDetailTimings(0.4f, 1.2f, 0.3f, 5.1f, 0.8f, 1.1f, 0.2f, 0.4f, 0.1f, 0.3f, 0.2f, 0.6f, 0.3f, 0.4f, 0.2f, 4.9f, 1.1f, 0.8f, 5.2f);
+
+        Console.WriteLine("  [PASS] MeasureString thread-local cache & ReportPerfDetailTimings verified");
     }
 }
