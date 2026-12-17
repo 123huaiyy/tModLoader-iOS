@@ -50,6 +50,39 @@ assert old in txt, "Expected OnlyHasDefaultOutputDevice guard not found in SDL_a
 open(p, "w", encoding="utf-8").write(txt.replace(old, new, 1))
 print("Patched SDL_audio.c to allow multiple concurrent CoreAudio playback streams")
 PY
+# Ensure SDL_GetWindowSizeInPixels matches SDL_uikitopenglview's actual EAGL backing dimensions
+# when contentScaleFactor is locked below nativeScale (e.g., 1080p/720p render scaling); otherwise
+# FNA3D creates a faux backbuffer and glBlitFramebuffers into a 2868x1320 dst rect on a smaller RBO.
+python3 - <<'PY' "$WORK/sdl/src/video/uikit/SDL_uikitwindow.m"
+import sys
+p = sys.argv[1]
+txt = open(p, "r", encoding="utf-8").read()
+old = """void UIKit_GetWindowSizeInPixels(_THIS, SDL_Window * window, int *w, int *h)
+{ @autoreleasepool
+{
+    SDL_WindowData *windata = (__bridge SDL_WindowData *) window->driverdata;
+    UIView *view = windata.viewcontroller.view;
+    CGSize size = view.bounds.size;"""
+new = """void UIKit_GetWindowSizeInPixels(_THIS, SDL_Window * window, int *w, int *h)
+{ @autoreleasepool
+{
+    SDL_WindowData *windata = (__bridge SDL_WindowData *) window->driverdata;
+    UIView *view = windata.viewcontroller.view;
+#if defined(SDL_VIDEO_OPENGL_ES) || defined(SDL_VIDEO_OPENGL_ES2)
+    if ([view isKindOfClass:[SDL_uikitopenglview class]]) {
+        SDL_uikitopenglview *glview = (SDL_uikitopenglview *) view;
+        if (glview.backingWidth > 0 && glview.backingHeight > 0) {
+            *w = glview.backingWidth;
+            *h = glview.backingHeight;
+            return;
+        }
+    }
+#endif
+    CGSize size = view.bounds.size;"""
+assert old in txt, "Expected UIKit_GetWindowSizeInPixels block not found in SDL_uikitwindow.m"
+open(p, "w", encoding="utf-8").write(txt.replace(old, new, 1))
+print("Patched SDL_uikitwindow.m so UIKit_GetWindowSizeInPixels reports real EAGL backing size")
+PY
 cmake -S "$WORK/sdl" -B "$WORK/sdl-build" \
     -DCMAKE_SYSTEM_NAME=iOS \
     -DCMAKE_OSX_SYSROOT="$SDK" \

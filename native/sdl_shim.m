@@ -518,9 +518,6 @@ static void tml_glview_set_scale_imp(id self, SEL _cmd, CGFloat scale) {
 }
 
 static void tml_glview_layout_imp(id self, SEL _cmd) {
-    if (g_orig_glview_layout) {
-        g_orig_glview_layout(self, _cmd);
-    }
     UIView *v = (UIView *)self;
     g_main_gl_view = v;
     CGFloat enforced = tml_effective_gl_scale(v);
@@ -532,12 +529,16 @@ static void tml_glview_layout_imp(id self, SEL _cmd) {
         v.layer.contentsScale = enforced;
     }
     v.layer.magnificationFilter = kCAFilterLinear;
+    if (g_orig_glview_layout) {
+        g_orig_glview_layout(self, _cmd);
+    }
     if (g_main_window && !atomic_load_explicit(&g_resigning_active, memory_order_acquire) &&
         SDL_GL_GetCurrentContext() != NULL) {
         int dw = 0, dh = 0;
         SDL_GL_GetDrawableSize(g_main_window, &dw, &dh);
-        int expW = (int)llround(v.bounds.size.width * enforced);
-        int expH = (int)llround(v.bounds.size.height * enforced);
+        // Match SDL_uikitopenglview / CAEAGLLayer integer truncation (with tiny epsilon for exact integers).
+        int expW = (int)(v.bounds.size.width * enforced + 1e-4);
+        int expH = (int)(v.bounds.size.height * enforced + 1e-4);
         if (abs(dw - expW) > 1 || abs(dh - expH) > 1) {
             SEL updSel = NSSelectorFromString(@"updateFrame");
             if ([v respondsToSelector:updSel]) {
@@ -610,7 +611,7 @@ static void tml_sync_window_and_drawable(SDL_Window *window, int emit_resize) {
             g_main_gl_view = glView;
             CGRect tf = glView.superview ? glView.superview.bounds : uiWin.bounds;
             BOOL changed = NO;
-            if (tf.size.width > 0 && tf.size.height > 0 && !CGSizeEqualToSize(glView.frame.size, tf.size)) {
+            if (tf.size.width > 0 && tf.size.height > 0 && !CGRectEqualToRect(glView.frame, tf)) {
                 glView.frame = tf;
                 [glView setNeedsLayout];
                 [glView layoutIfNeeded];
@@ -624,8 +625,8 @@ static void tml_sync_window_and_drawable(SDL_Window *window, int emit_resize) {
                 changed = YES;
             }
             SDL_GL_GetDrawableSize(win, &dw, &dh);
-            int expW = (int)llround(glView.bounds.size.width * glView.contentScaleFactor);
-            int expH = (int)llround(glView.bounds.size.height * glView.contentScaleFactor);
+            int expW = (int)(glView.bounds.size.width * glView.contentScaleFactor + 1e-4);
+            int expH = (int)(glView.bounds.size.height * glView.contentScaleFactor + 1e-4);
             if (!atomic_load_explicit(&g_resigning_active, memory_order_acquire) &&
                 SDL_GL_GetCurrentContext() != NULL &&
                 (changed || abs(dw - expW) > 1 || abs(dh - expH) > 1)) {
@@ -641,8 +642,8 @@ static void tml_sync_window_and_drawable(SDL_Window *window, int emit_resize) {
             tml_ensure_display_pacer();
         } else {
             CGRect pts = (uiWin && uiWin.bounds.size.width > 0) ? uiWin.bounds : [UIScreen mainScreen].bounds;
-            dw = (int)llround(fmax(pts.size.width, pts.size.height) * g_target_scale);
-            dh = (int)llround(fmin(pts.size.width, pts.size.height) * g_target_scale);
+            dw = (int)(fmax(pts.size.width, pts.size.height) * g_target_scale + 1e-4);
+            dh = (int)(fmin(pts.size.width, pts.size.height) * g_target_scale + 1e-4);
         }
 
         if (dw >= 320 && dh >= 200) {
@@ -653,7 +654,9 @@ static void tml_sync_window_and_drawable(SDL_Window *window, int emit_resize) {
             if (g_mouse_x >= dw) g_mouse_x = dw - 1;
             if (g_mouse_y >= dh) g_mouse_y = dh - 1;
             if (sizeChanged || fnaNeedsSync) {
-                tml_log("drawable synced -> %dx%d (scale=%.2fx)", dw, dh, (double)g_target_scale);
+                int pxW = 0, pxH = 0;
+                SDL_GetWindowSizeInPixels(win, &pxW, &pxH);
+                tml_log("drawable synced -> %dx%d (winPx=%dx%d, scale=%.2fx)", dw, dh, pxW, pxH, (double)g_target_scale);
                 if (uiWin) tml_overlay_bring_to_front((__bridge void *)uiWin);
                 if (emit_resize) {
                     g_last_fna_w = dw;
@@ -1069,8 +1072,8 @@ static int tml_SDL_Init(Uint32 flags) {
             atomic_load_explicit(&g_render_res_mode, memory_order_acquire),
             [UIScreen mainScreen]);
         CGRect pts = [UIScreen mainScreen].bounds;
-        g_drawable_w = (int)llround(fmax(pts.size.width, pts.size.height) * g_target_scale);
-        g_drawable_h = (int)llround(fmin(pts.size.width, pts.size.height) * g_target_scale);
+        g_drawable_w = (int)(fmax(pts.size.width, pts.size.height) * g_target_scale + 1e-4);
+        g_drawable_h = (int)(fmin(pts.size.width, pts.size.height) * g_target_scale + 1e-4);
         g_mouse_x = g_drawable_w / 2;
         g_mouse_y = g_drawable_h / 2;
     }
@@ -1393,6 +1396,7 @@ static const TMLSdlShimEntry k_sdl_shims[] = {
     { "SDL_GL_GetSwapInterval", (void *)tml_SDL_GL_GetSwapInterval },
     { "SDL_GL_SwapWindow", (void *)tml_SDL_GL_SwapWindow },
     { "SDL_GetWindowSize", (void *)tml_SDL_GetWindowSize },
+    { "SDL_GetWindowSizeInPixels", (void *)tml_SDL_GL_GetDrawableSize },
     { "SDL_GL_GetDrawableSize", (void *)tml_SDL_GL_GetDrawableSize },
     { "SDL_GetWindowPosition", (void *)tml_SDL_GetWindowPosition },
     { "SDL_GetWindowBordersSize", (void *)tml_SDL_GetWindowBordersSize },
