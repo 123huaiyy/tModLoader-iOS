@@ -118,6 +118,13 @@ New-Item -ItemType Directory -Force $VanillaDir | Out-Null
 Copy-Item -Path (Join-Path $TerrariaDir "Content") -Destination (Join-Path $VanillaDir "Content") -Recurse -Force
 Copy-Item -Path (Join-Path $TerrariaDir "Terraria.exe") -Destination (Join-Path $VanillaDir "Terraria.exe") -Force
 
+$XnbCacheDir = Join-Path (Split-Path $Stage) "xnb_lz4_cache"
+$FnaForLzx = Get-ChildItem -Path (Join-Path $TmlDir "Libraries") -Filter "FNA.dll" -Recurse | Select-Object -First 1 -ExpandProperty FullName
+if (-not $FnaForLzx) { $FnaForLzx = Join-Path $BundleDotnet "FNA.dll" }
+Write-Host "  Transcoding LZX .xnb assets -> native LZ4 (cache: $XnbCacheDir)..."
+& $DotnetExe $PatcherDll transcode-xnb $FnaForLzx --cache $XnbCacheDir (Join-Path $VanillaDir "Content") $TmlContentDst
+if ($LASTEXITCODE -ne 0) { throw "TMLMono.Patcher transcode-xnb failed with exit code $LASTEXITCODE" }
+
 # Extract Terraria.exe icon -> AppIcon60x60@2x.png & @3x.png
 try {
     Add-Type -AssemblyName System.Drawing

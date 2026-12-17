@@ -18,8 +18,41 @@ internal static class Program
             return PatchAll(args[1], args[2], args[3]);
         }
 
+        if (args.Length >= 3 && args[0] == "transcode-xnb")
+        {
+            return RunTranscodeXnb(args);
+        }
+
         Console.Error.WriteLine("Usage: TMLMono.Patcher patch-all <tmlExtractedDir> <TMLMono.GameFixes.dll> <outDotnetDir>");
+        Console.Error.WriteLine("       TMLMono.Patcher transcode-xnb <FNA.dll> [--cache <cacheDir>] <contentDir> [<contentDir>...]");
         return 2;
+    }
+
+    private static int RunTranscodeXnb(string[] args)
+    {
+        string fnaDll = args[1];
+        string? cacheDir = null;
+        List<string> dirs = new();
+        for (int i = 2; i < args.Length; i++)
+        {
+            if (args[i] == "--cache" && i + 1 < args.Length)
+            {
+                cacheDir = args[++i];
+                continue;
+            }
+            dirs.Add(args[i]);
+        }
+
+        if (dirs.Count == 0)
+        {
+            Console.Error.WriteLine("No content directories supplied to transcode-xnb.");
+            return 2;
+        }
+
+        XnbTranscodeStats stats = XnbTranscoder.TranscodeDirectories(fnaDll, dirs, cacheDir);
+        Console.WriteLine(
+            $"[XnbTranscoder] total={stats.TotalFiles} lz4={stats.TranscodedToLz4} uncompressed={stats.StoredUncompressed} skipped={stats.SkippedNonLzx} cacheHits={stats.CacheHits} before={stats.BytesBefore / 1048576.0:F2}MB after={stats.BytesAfter / 1048576.0:F2}MB");
+        return 0;
     }
 
     private static int PatchAll(string tmlDir, string fixesPath, string outDir)
@@ -212,6 +245,7 @@ internal static class Program
 
         int pInvokes = StubDesktopPInvokes(mod, stubsType, extraModules: new[] { "Foundation" });
         int entryCalls = RedirectEntryAssemblyCalls(mod, hooksType);
+        OptimizationPatches.PatchReLogicDeferredFonts(mod, fixesMod);
         Console.WriteLine($"  ReLogic.dll: stubbed {pInvokes} desktop/OSX P/Invokes, EntryAssembly calls={entryCalls}");
 
         resolver.SynthesizeMissing(mod);
@@ -247,6 +281,7 @@ internal static class Program
         TypeDefinition hooksType = RequireType(fixesMod, "TMLMono.GameFixes.TmlRuntimeHooks");
         int pInvokes = StubDesktopPInvokes(mod, stubsType, extraModules: new[] { "__Native" });
         int entryCalls = RedirectEntryAssemblyCalls(mod, hooksType);
+        OptimizationPatches.PatchFnaLz4Xnb(mod, fixesMod);
         Console.WriteLine($"  FNA.dll: stubbed {pInvokes} non-iOS P/Invokes, EntryAssembly calls={entryCalls}");
 
         resolver.SynthesizeMissing(mod);
@@ -917,6 +952,8 @@ internal static class Program
         int pinvokeCount = StubDesktopPInvokes(mod, stubsType, extraModules: new[] { "libc" });
         int entryCount = RedirectEntryAssemblyCalls(mod, hooksType);
         Console.WriteLine($"  tModLoader.dll: Console guards={consCount}, Process guards={procCount}, P/Invokes stubbed={pinvokeCount}, EntryAssembly={entryCount}");
+
+        OptimizationPatches.PatchTModLoaderLocalizationAndStartup(mod, fixesMod);
 
         resolver.SynthesizeMissing(mod);
         asm.Write(dstPath);

@@ -1,5 +1,8 @@
+using System.Buffers.Binary;
+using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using K4os.Compression.LZ4;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 using MonoMod.Core;
@@ -25,6 +28,8 @@ internal static class Program
         TestCrashSentinel();
         TestModCompatRewriter();
         TestLoggingPathsAndHooks();
+        TestCultureSplashAndLz4Stream();
+        TestDeferredFontCacheAndDxt3();
 
         if (args.Contains("--with-mono-detour"))
         {
@@ -202,5 +207,210 @@ internal static class Program
         }
 
         Console.WriteLine("  [PASS] InterpDetourFactory (Hook + orig + Undo + ILHook)");
+    }
+
+    private sealed class ChunkedReadStream : MemoryStream
+    {
+        public ChunkedReadStream(byte[] buffer) : base(buffer, writable: false) { }
+        public override int Read(byte[] buffer, int offset, int count)
+            => base.Read(buffer, offset, Math.Min(count, 13));
+    }
+
+    private sealed class FakeTexture2DReader { }
+
+    private sealed class FakeContentReader : BinaryReader
+    {
+#pragma warning disable CS0414
+        private readonly int version = 5;
+        private readonly char platform = 'w';
+        private readonly object[] typeReaders = { new FakeTexture2DReader() };
+#pragma warning restore CS0414
+        public FakeContentReader(Stream input) : base(input) { }
+    }
+
+    private sealed class FakeFontPage
+    {
+        public object? Texture = null;
+        public readonly List<char> Characters;
+        public FakeFontPage(List<char> chars) => Characters = chars;
+    }
+
+    private struct FakeSpriteCharacterData
+    {
+        public object? Texture;
+        public int GlyphId;
+    }
+
+    private sealed class FakeDynamicSpriteFont
+    {
+        public Dictionary<char, FakeSpriteCharacterData> _spriteCharacters = new();
+        public char DefaultCharacter = '?';
+        public FakeSpriteCharacterData _defaultCharacterData;
+    }
+
+    private sealed class FakeSpriteBatch
+    {
+        public object GraphicsDevice { get; } = new object();
+    }
+
+    private sealed class FakeTex : IDisposable
+    {
+        public int Page { get; }
+        public int Width { get; }
+        public int Height { get; }
+        public bool Disposed { get; private set; }
+        public FakeTex(int page, int w, int h) { Page = page; Width = w; Height = h; }
+        public void Dispose() => Disposed = true;
+    }
+
+    private static void TestCultureSplashAndLz4Stream()
+    {
+        if (CompatStartupHelpers.SafeGetCultureName(new CultureInfo("zh-Hans")) != "zh-Hans")
+            throw new InvalidOperationException("SafeGetCultureName failed for zh-Hans");
+        if (CompatStartupHelpers.SafeGetCultureName(new CultureInfo("en-US")) != "en-US")
+            throw new InvalidOperationException("SafeGetCultureName modified en-US unexpectedly");
+        if (!CompatStartupHelpers.SafeStringEqualsIgnoreCase("zh-HANS", "zh-Hans") ||
+            CompatStartupHelpers.SafeStringEqualsIgnoreCase("en-US", "zh-Hans"))
+            throw new InvalidOperationException("SafeStringEqualsIgnoreCase failed");
+
+        bool quick = false;
+        int counter = 10;
+        CompatStartupHelpers.AccelerateSplash(ref quick, ref counter, asyncLoadComplete: false);
+        if (quick || counter != 10)
+            throw new InvalidOperationException("AccelerateSplash mutated state before async load complete");
+        CompatStartupHelpers.AccelerateSplash(ref quick, ref counter, asyncLoadComplete: true);
+        if (!quick || counter != 201)
+            throw new InvalidOperationException($"AccelerateSplash unexpected result: quick={quick}, counter={counter}");
+
+        byte[] raw = new byte[64 * 1024 + 37];
+        for (int i = 0; i < raw.Length; i++)
+            raw[i] = (byte)((i * 7 + (i >> 6)) & 0xFF);
+        byte[] compressed = new byte[LZ4Codec.MaximumOutputSize(raw.Length)];
+        int compLen = LZ4Codec.Encode(raw, compressed, LZ4Level.L09_HC);
+
+        try
+        {
+            CompatStartupHelpers.DesktopLz4Hook = (src, srcLen, dst, dstCap) =>
+                LZ4Codec.Decode(src.AsSpan(0, srcLen), dst.AsSpan(0, dstCap));
+
+            using var chunked = new ChunkedReadStream(compressed.AsSpan(0, compLen).ToArray());
+            using var ms = CompatStartupHelpers.DecompressXnbLz4Stream(chunked, compLen, raw.Length);
+            if (ms.Position != 0 || ms.Length != raw.Length || !ms.ToArray().AsSpan().SequenceEqual(raw))
+                throw new InvalidOperationException("DecompressXnbLz4Stream round-trip mismatch");
+        }
+        finally
+        {
+            CompatStartupHelpers.DesktopLz4Hook = null;
+        }
+
+        Console.WriteLine("  [PASS] Culture normalization (zh-HANS->zh-Hans) + AccelerateSplash + LZ4 XNB stream");
+    }
+
+    private static void TestDeferredFontCacheAndDxt3()
+    {
+        // Build two 4x4 DXT3 blocks (8x4 image = 32 bytes DXT3): block 0 bright white/alpha 0xF, block 1 mixed
+        byte[] dxt = new byte[32];
+        // Block 0: all alpha nibbles = 0xF, c0=0xFFFF, c1=0x0000, idx=0 (all c0 white)
+        for (int i = 0; i < 8; i++) dxt[i] = 0xFF;
+        BinaryPrimitives.WriteUInt16LittleEndian(dxt.AsSpan(8, 2), 0xFFFF);
+        BinaryPrimitives.WriteUInt16LittleEndian(dxt.AsSpan(10, 2), 0x0000);
+        BinaryPrimitives.WriteUInt32LittleEndian(dxt.AsSpan(12, 4), 0x00000000);
+        // Block 1: alpha nibbles alternating 0x0 / 0xA, c0=0xF800 (red), c1=0x001F (blue), idx=0x55555555 (all index 1 -> c1 blue)
+        for (int i = 16; i < 24; i++) dxt[i] = 0xA0;
+        BinaryPrimitives.WriteUInt16LittleEndian(dxt.AsSpan(24, 2), 0xF800);
+        BinaryPrimitives.WriteUInt16LittleEndian(dxt.AsSpan(26, 2), 0x001F);
+        BinaryPrimitives.WriteUInt32LittleEndian(dxt.AsSpan(28, 4), 0x55555555);
+
+        byte[] rgba = new byte[8 * 4 * 4];
+        DeferredFontCache.DecodeDxt3ToRgba8(dxt, 8, 4, rgba);
+        // Pixel (0,0) = white (255,255,255,255); Pixel (4,0) = (0,0,255,0); Pixel (5,0) = (0,0,255,0xAA)
+        if (rgba[0] != 255 || rgba[1] != 255 || rgba[2] != 255 || rgba[3] != 255)
+            throw new InvalidOperationException($"DXT3 block0 pixel(0,0) mismatch: {rgba[0]},{rgba[1]},{rgba[2]},{rgba[3]}");
+        int off4 = 4 * 4;
+        int off5 = 5 * 4;
+        if (rgba[off4 + 2] != 255 || rgba[off4 + 3] != 0 || rgba[off5 + 2] != 255 || rgba[off5 + 3] != 0xAA)
+            throw new InvalidOperationException("DXT3 block1 alpha/color mismatch");
+
+        int createdCount = 0;
+        try
+        {
+            CompatStartupHelpers.DesktopLz4Hook = (src, srcLen, dst, dstCap) =>
+                LZ4Codec.Decode(src.AsSpan(0, srcLen), dst.AsSpan(0, dstCap));
+            CompatStartupHelpers.DesktopLz4CompressHook = (src, srcLen, dst, dstCap) =>
+                LZ4Codec.Encode(src.AsSpan(0, srcLen), dst.AsSpan(0, dstCap), LZ4Level.L00_FAST);
+            DeferredFontCache.DesktopTextureFactoryHook = (_, w, h, pixels) =>
+            {
+                if (pixels.Length != w * h * 4)
+                    throw new InvalidOperationException("Unexpected RGBA buffer size");
+                return new FakeTex(createdCount++, w, h);
+            };
+
+            // Build two serialized XNB Texture2D payloads (typeId=1, SurfaceFormat.Dxt3=5, 8x4, mip=1, sz=32, bytes)
+            using var payloadMs = new MemoryStream();
+            using (var bw = new BinaryWriter(payloadMs, System.Text.Encoding.UTF8, leaveOpen: true))
+            {
+                for (int p = 0; p < 2; p++)
+                {
+                    bw.Write7BitEncodedInt(1); // typeReader 1 (FakeTexture2DReader)
+                    bw.Write(5);                // SurfaceFormat.Dxt3
+                    bw.Write(8);                // width
+                    bw.Write(4);                // height
+                    bw.Write(1);                // mipCount
+                    bw.Write(dxt.Length);
+                    bw.Write(dxt);
+                }
+            }
+            payloadMs.Position = 0;
+
+            var reader = new FakeContentReader(payloadMs);
+            var font = new FakeDynamicSpriteFont();
+            if (!DeferredFontCache.TryDeferFontPage(reader, font, 0) ||
+                !DeferredFontCache.TryDeferFontPage(reader, font, 1))
+                throw new InvalidOperationException("TryDeferFontPage returned false on valid v5 DXT3 stream");
+
+            var pages = new[]
+            {
+                new FakeFontPage(new List<char> { 'A', '?' }),
+                new FakeFontPage(new List<char> { '字', '体' }),
+            };
+            font._spriteCharacters['A'] = new FakeSpriteCharacterData { Texture = null, GlyphId = 1 };
+            font._spriteCharacters['?'] = new FakeSpriteCharacterData { Texture = null, GlyphId = 2 };
+            font._spriteCharacters['字'] = new FakeSpriteCharacterData { Texture = null, GlyphId = 3 };
+            font._spriteCharacters['体'] = new FakeSpriteCharacterData { Texture = null, GlyphId = 4 };
+            font._defaultCharacterData = font._spriteCharacters['?'];
+
+            DeferredFontCache.BindDeferredFontPages(font, pages, font._spriteCharacters);
+
+            var sb = new FakeSpriteBatch();
+            // Pump 1 frame so evictions can trigger after >=2 frames
+            CompatStartupHelpers.OnAfterDrawMemoryCheck();
+            object? tex1 = DeferredFontCache.MaterializeGlyphTexture(font, '字', sb);
+            if (tex1 is not FakeTex ft1 || ft1.Disposed || font._spriteCharacters['体'].Texture != ft1)
+                throw new InvalidOperationException("MaterializeGlyphTexture did not populate sibling char '体' on page 1");
+
+            // Frame-safe eviction check: advance 2 frames, evict down to 0 non-page0 pages, verify delayed disposal
+            CompatStartupHelpers.OnAfterDrawMemoryCheck();
+            CompatStartupHelpers.OnAfterDrawMemoryCheck();
+            DeferredFontCache.EvictColdPages(maxToKeep: 0);
+            if (ft1.Disposed || font._spriteCharacters['字'].Texture != null)
+                throw new InvalidOperationException("EvictColdPages either disposed too early or did not detach page 1");
+            CompatStartupHelpers.OnAfterDrawMemoryCheck();
+            CompatStartupHelpers.OnAfterDrawMemoryCheck();
+            if (!ft1.Disposed)
+                throw new InvalidOperationException("Frame-deferred Dispose did not fire after 2 frames");
+
+            // Re-materializing an evicted char should cleanly rebuild from compressed DXT3 buffer
+            object? tex1Rebuilt = DeferredFontCache.MaterializeGlyphTexture(font, '字', sb);
+            if (tex1Rebuilt == null || ReferenceEquals(tex1Rebuilt, ft1) || font._spriteCharacters['字'].Texture != tex1Rebuilt)
+                throw new InvalidOperationException("Re-materializing evicted glyph page failed");
+        }
+        finally
+        {
+            CompatStartupHelpers.DesktopLz4Hook = null;
+            CompatStartupHelpers.DesktopLz4CompressHook = null;
+            DeferredFontCache.DesktopTextureFactoryHook = null;
+        }
+
+        Console.WriteLine("  [PASS] DeferredFontCache + DXT3->RGBA8 + frame-safe LRU eviction/rematerialize");
     }
 }

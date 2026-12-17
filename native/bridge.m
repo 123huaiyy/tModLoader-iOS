@@ -438,6 +438,30 @@ int tml_bridge_consume_memory_purge_request(void) {
     return atomic_exchange_explicit(&g_memory_purge_requested, 0, memory_order_acq_rel);
 }
 
+extern int LZ4_decompress_safe(const char *src, char *dst, int compressedSize, int dstCapacity);
+extern int LZ4_compress_default(const char *src, char *dst, int srcSize, int dstCapacity);
+extern int LZ4_compressBound(int inputSize);
+
+int tml_bridge_lz4_decompress(const void *src, int src_len, void *dst, int dst_cap) {
+    if (!src || !dst || src_len < 0 || dst_cap < 0)
+        return -1;
+    if (dst_cap == 0)
+        return (src_len == 0) ? 0 : -1;
+    return LZ4_decompress_safe((const char *)src, (char *)dst, src_len, dst_cap);
+}
+
+int tml_bridge_lz4_compress(const void *src, int src_len, void *dst, int dst_cap) {
+    if (!src || !dst || src_len <= 0 || dst_cap <= 0)
+        return -1;
+    return LZ4_compress_default((const char *)src, (char *)dst, src_len, dst_cap);
+}
+
+int tml_bridge_lz4_compress_bound(int src_len) {
+    if (src_len < 0)
+        return 0;
+    return LZ4_compressBound(src_len);
+}
+
 void tml_bridge_trim_memory(void) {
     mono_gc_collect(mono_gc_max_generation());
 }
@@ -525,6 +549,9 @@ static const TMLNativeSym k_internal_syms[] = {
     { "tml_bridge_get_process_memory_bytes", (void *)&tml_bridge_get_process_memory_bytes },
     { "tml_bridge_is_jit_enabled", (void *)&tml_bridge_is_jit_enabled },
     { "tml_bridge_log_line", (void *)&tml_bridge_log_line },
+    { "tml_bridge_lz4_compress", (void *)&tml_bridge_lz4_compress },
+    { "tml_bridge_lz4_compress_bound", (void *)&tml_bridge_lz4_compress_bound },
+    { "tml_bridge_lz4_decompress", (void *)&tml_bridge_lz4_decompress },
     { "tml_bridge_prompt_text_input", (void *)&tml_bridge_prompt_text_input },
     { "tml_bridge_report_fatal_error", (void *)&tml_bridge_report_fatal_error },
     { "tml_bridge_trim_memory", (void *)&tml_bridge_trim_memory },
