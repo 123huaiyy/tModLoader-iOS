@@ -1087,14 +1087,22 @@ static void tml_SDL_SetWindowBordered(SDL_Window *window, SDL_bool bordered) { (
 static void tml_SDL_SetWindowResizable(SDL_Window *window, SDL_bool resizable) { (void)window; (void)resizable; }
 static void tml_SDL_SetWindowIcon(SDL_Window *window, SDL_Surface *icon) { (void)window; (void)icon; }
 
+static int tml_SDL_GetNumVideoDisplays(void) {
+    return 1;
+}
+
+static int tml_SDL_GetNumDisplayModes(int displayIndex) {
+    return (displayIndex == 0) ? 1 : 0;
+}
+
 static int tml_SDL_GetDisplayBounds(int displayIndex, SDL_Rect *rect) {
-    (void)displayIndex;
+    if (displayIndex != 0) return -1;
     if (rect) { rect->x = 0; rect->y = 0; rect->w = g_drawable_w; rect->h = g_drawable_h; }
     return 0;
 }
 
 static int tml_SDL_GetCurrentDisplayMode(int displayIndex, SDL_DisplayMode *mode) {
-    (void)displayIndex;
+    if (displayIndex != 0) return -1;
     if (mode) {
         mode->format = SDL_PIXELFORMAT_RGBA8888;
         mode->w = g_drawable_w;
@@ -1106,8 +1114,14 @@ static int tml_SDL_GetCurrentDisplayMode(int displayIndex, SDL_DisplayMode *mode
 }
 
 static int tml_SDL_GetDisplayMode(int displayIndex, int modeIndex, SDL_DisplayMode *mode) {
-    if (modeIndex == 0) return tml_SDL_GetCurrentDisplayMode(displayIndex, mode);
-    return -1;
+    // Terraria.Main.LoadSettings iterates SDL_GetDisplayMode(j++, i, out mode) with swapped args.
+    // Enforce both indices == 0 so j >= 1 terminates the loop cleanly instead of spinning forever.
+    if (displayIndex != 0 || modeIndex != 0) return -1;
+    return tml_SDL_GetCurrentDisplayMode(displayIndex, mode);
+}
+
+static const char *tml_SDL_GetDisplayName(int displayIndex) {
+    return (displayIndex == 0) ? "iOS Display" : NULL;
 }
 
 static Uint32 tml_SDL_GetMouseState(int *x, int *y) {
@@ -1219,10 +1233,13 @@ static const TMLSdlShimEntry k_sdl_shims[] = {
     { "SDL_SetWindowBordered", (void *)tml_SDL_SetWindowBordered },
     { "SDL_SetWindowResizable", (void *)tml_SDL_SetWindowResizable },
     { "SDL_SetWindowIcon", (void *)tml_SDL_SetWindowIcon },
+    { "SDL_GetNumVideoDisplays", (void *)tml_SDL_GetNumVideoDisplays },
+    { "SDL_GetNumDisplayModes", (void *)tml_SDL_GetNumDisplayModes },
     { "SDL_GetDisplayBounds", (void *)tml_SDL_GetDisplayBounds },
     { "SDL_GetCurrentDisplayMode", (void *)tml_SDL_GetCurrentDisplayMode },
     { "SDL_GetDesktopDisplayMode", (void *)tml_SDL_GetCurrentDisplayMode },
     { "SDL_GetDisplayMode", (void *)tml_SDL_GetDisplayMode },
+    { "SDL_GetDisplayName", (void *)tml_SDL_GetDisplayName },
     { "SDL_GetMouseState", (void *)tml_SDL_GetMouseState },
     { "SDL_GetGlobalMouseState", (void *)tml_SDL_GetGlobalMouseState },
     { "SDL_ShowCursor", (void *)tml_SDL_ShowCursor },

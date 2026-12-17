@@ -567,10 +567,24 @@ internal static class Program
 
             MethodDefinition? clientInit = mainTypeForProg.Methods.FirstOrDefault(m => m.Name == "ClientInitialize" && m.Parameters.Count == 0);
             if (clientInit != null && clientInit.HasBody)
+            {
                 PrependLoadingProgress(clientInit, logBootStage, 0.48f, "正在初始化图形视口与成就配置...");
+                InsertProgressBeforeCall(clientInit, "Terraria.Main", "SetDisplayMonitor", logBootStage, 0.50f, "正在同步显示分辨率与渲染目标...");
+                InsertProgressBeforeCall(clientInit, "Terraria.Initializers.UILinksInitializer", "Load", logBootStage, 0.53f, "正在构建成就与界面导航系统...");
+            }
 
             MethodDefinition loadContent = RequireMethod(mainTypeForProg, "LoadContent", 0);
             PrependLoadingProgress(loadContent, logBootStage, 0.55f, "正在加载着色器、音频与原版资源...");
+
+            TypeDefinition? soundEngineType = mod.GetType("Terraria.Audio.SoundEngine");
+            MethodDefinition? soundInit = soundEngineType?.Methods.FirstOrDefault(m => m.Name == "Initialize" && m.Parameters.Count == 0);
+            if (soundInit != null && soundInit.HasBody)
+                PrependLoadingProgress(soundInit, logBootStage, 0.57f, "正在检测与初始化音频系统...");
+
+            TypeDefinition? assetInitType = mod.GetType("Terraria.Initializers.AssetInitializer");
+            MethodDefinition? loadSplash = assetInitType?.Methods.FirstOrDefault(m => m.Name == "LoadSplashAssets" && m.Parameters.Count == 1);
+            if (loadSplash != null && loadSplash.HasBody)
+                PrependLoadingProgress(loadSplash, logBootStage, 0.64f, "正在加载启动画面贴图...");
 
             TypeDefinition? modLoaderType = mod.GetType("Terraria.ModLoader.ModLoader");
             MethodDefinition? prepAssets = modLoaderType?.Methods.FirstOrDefault(m => m.Name == "PrepareAssets" && m.Parameters.Count == 0);
