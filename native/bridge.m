@@ -645,19 +645,50 @@ static void tml_mono_log_cb(const char *log_domain, const char *log_level, const
 
 static UIWindow *g_boot_window = nil;
 
+static BOOL is_usable_app_window(UIWindow *w) {
+    if (!w || w.hidden) return NO;
+    if (w == g_boot_window) return YES;
+    UIViewController *rvc = w.rootViewController;
+    if (!rvc) return NO;
+    if (w.windowLevel < UIWindowLevelNormal - 0.5 || w.windowLevel > UIWindowLevelNormal + 0.5) return NO;
+    NSString *wClass = NSStringFromClass([w class]);
+    if ([wClass containsString:@"Keyboard"] ||
+        [wClass containsString:@"TextEffects"] ||
+        [wClass containsString:@"Snapshot"] ||
+        [wClass containsString:@"StatusBar"] ||
+        [wClass hasPrefix:@"_UI"]) {
+        return NO;
+    }
+    NSString *vcClass = NSStringFromClass([rvc class]);
+    if ([vcClass containsString:@"InputWindow"] ||
+        [vcClass containsString:@"Keyboard"]) {
+        return NO;
+    }
+    return YES;
+}
+
 static UIWindow *find_active_window(void) {
+    UIWindow *keyAppWindow = nil;
+    UIWindow *anyAppWindow = nil;
     UIWindow *fallback = nil;
     for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
         if (![s isKindOfClass:[UIWindowScene class]]) continue;
         UIWindowScene *ws = (UIWindowScene *)s;
-        for (UIWindow *w in ws.windows) {
-            if (!w.hidden) {
-                if (w != g_boot_window) return w;
-                fallback = w;
+        for (UIWindow *w in [ws.windows reverseObjectEnumerator]) {
+            if (!is_usable_app_window(w)) continue;
+            if (w == g_boot_window) {
+                if (!fallback) fallback = w;
+                continue;
             }
+            if (w.isKeyWindow && !keyAppWindow) {
+                keyAppWindow = w;
+                break;
+            }
+            if (!anyAppWindow) anyAppWindow = w;
         }
+        if (keyAppWindow) break;
     }
-    return fallback ?: g_boot_window;
+    return keyAppWindow ?: anyAppWindow ?: fallback ?: g_boot_window;
 }
 
 static UIWindow *ensure_boot_window(void) {

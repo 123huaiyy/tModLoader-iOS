@@ -301,22 +301,28 @@ internal static class Program
             Console.WriteLine("  tModLoader.dll: MonoLaunch.ResolveNativeLibrary -> TmlRuntimeHooks.ResolveNativeLibrary");
         }
 
-        // 4.3 InstallVerifier.Startup -> set DistributionPlatform = GoG (2) and vanillaExePath = <AppBundle>/Vanilla/Terraria.exe
-        //     so SocialAPI defaults cleanly to SocialMode.None (no desktop SteamIPC crash) and InitTMLContentManager reads <AppBundle>/Vanilla/Content!
+        // 4.3 InstallVerifier.cctor + Startup + DetectPlatform + CheckSteam/CheckGoG -> iOS GoG mode
+        //     Without patching .cctor(), CLR triggers UnknownVerificationOS (IsOSPlatform checks Win/OSX/Linux only) before Startup() executes.
         TypeDefinition installVerifier = mod.GetType("Terraria.ModLoader.Engine.InstallVerifier")
             ?? throw new InvalidOperationException("InstallVerifier not found");
-        MethodDefinition ivStartup = installVerifier.Methods.First(m => m.Name == "Startup" && m.Parameters.Count == 0);
         FieldDefinition distPlatField = installVerifier.Fields.First(f => f.Name == "DistributionPlatform");
         FieldDefinition vanillaExeField = installVerifier.Fields.First(f => f.Name == "vanillaExePath");
         MethodReference getVanillaDir = mod.ImportReference(RequireMethod(hooksType, "GetVanillaInstallDir", 0));
         MethodReference pathCombine3 = mod.ImportReference(typeof(Path).GetMethod("Combine", new[] { typeof(string), typeof(string), typeof(string) })!);
+        TypeReference byteType = mod.TypeSystem.Byte;
+
+        static ILProcessor ResetBody(MethodDefinition method)
         {
-            var body = ivStartup.Body;
+            var body = method.Body;
             body.Instructions.Clear();
             body.ExceptionHandlers.Clear();
             body.Variables.Clear();
             body.InitLocals = false;
-            ILProcessor il = body.GetILProcessor();
+            return body.GetILProcessor();
+        }
+
+        void EmitGoGBundleConfig(ILProcessor il)
+        {
             il.Emit(OpCodes.Ldc_I4_2); // DistributionPlatform.GoG
             il.Emit(OpCodes.Stsfld, distPlatField);
             il.Emit(OpCodes.Call, getVanillaDir);
@@ -325,7 +331,59 @@ internal static class Program
             il.Emit(OpCodes.Call, pathCombine3);
             il.Emit(OpCodes.Stsfld, vanillaExeField);
             il.Emit(OpCodes.Ret);
-            Console.WriteLine("  tModLoader.dll: InstallVerifier.Startup -> GoG mode pointing to <AppBundle>/Vanilla/Terraria.exe");
+        }
+
+        MethodDefinition? ivCctor = installVerifier.Methods.FirstOrDefault(m => m.Name == ".cctor");
+        if (ivCctor != null)
+        {
+            ILProcessor il = ResetBody(ivCctor);
+            foreach (var (fieldName, value) in new[]
+            {
+                ("VanillaExe", "Terraria.exe"),
+                ("CheckExe", "Terraria_v1.4.5.8.exe"),
+                ("steamAPIPath", "libsteam_api.dylib"),
+                ("vanillaSteamAPI", "libsteam_api.dylib"),
+            })
+            {
+                il.Emit(OpCodes.Ldstr, value);
+                il.Emit(OpCodes.Stsfld, installVerifier.Fields.First(f => f.Name == fieldName));
+            }
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Stsfld, installVerifier.Fields.First(f => f.Name == "IsSteamUnsupported"));
+            foreach (string hashField in new[] { "steamAPIHash", "gogHash", "steamHash" })
+            {
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Newarr, byteType);
+                il.Emit(OpCodes.Stsfld, installVerifier.Fields.First(f => f.Name == hashField));
+            }
+            EmitGoGBundleConfig(il);
+            Console.WriteLine("  tModLoader.dll: InstallVerifier..cctor -> iOS GoG defaults (bypass UnknownVerificationOS)");
+        }
+
+        MethodDefinition ivStartup = installVerifier.Methods.First(m => m.Name == "Startup" && m.Parameters.Count == 0);
+        EmitGoGBundleConfig(ResetBody(ivStartup));
+        Console.WriteLine("  tModLoader.dll: InstallVerifier.Startup -> GoG mode pointing to <AppBundle>/Vanilla/Terraria.exe");
+
+        MethodDefinition? detectPlat = installVerifier.Methods.FirstOrDefault(m => m.Name == "DetectPlatform" && m.Parameters.Count == 1);
+        if (detectPlat != null)
+        {
+            ILProcessor il = ResetBody(detectPlat);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldstr, "iOS GoG Bundle");
+            il.Emit(OpCodes.Stind_Ref);
+            il.Emit(OpCodes.Ldc_I4_2); // DistributionPlatform.GoG
+            il.Emit(OpCodes.Ret);
+            Console.WriteLine("  tModLoader.dll: InstallVerifier.DetectPlatform -> GoG");
+        }
+
+        foreach (string verifyMethod in new[] { "CheckSteam", "CheckGoG" })
+        {
+            MethodDefinition? vm = installVerifier.Methods.FirstOrDefault(m => m.Name == verifyMethod && m.Parameters.Count == 0);
+            if (vm != null)
+            {
+                ResetBody(vm).Emit(OpCodes.Ret);
+                Console.WriteLine($"  tModLoader.dll: InstallVerifier.{verifyMethod} -> no-op");
+            }
         }
 
         // 4.3b SteamedWraps.Initialize & CoreSocialModule.Initialize -> safe offline iOS stubs (Steam Workshop handled by SwiftSteam)
