@@ -48,6 +48,7 @@ if [ -f "$RTPACK_NATIVE/icudt.dat" ]; then
 fi
 
 dotnet build "$ROOT/managed/TMLMono.GameFixes/TMLMono.GameFixes.csproj" -c Release -o "$WORK/fixes-out" --nologo
+dotnet publish "$ROOT/managed/TMLMono.GameFixes/TMLMono.GameFixes.csproj" -c Release -o "$WORK/fixes-pub" --nologo
 dotnet build "$ROOT/managed/TMLMono.Bootstrap/TMLMono.Bootstrap.csproj" -c Release -o "$WORK/boot-out" --nologo
 dotnet publish "$ROOT/managed/TMLMono.Patcher/TMLMono.Patcher.csproj" -c Release -o "$WORK/patcher-out" --nologo
 
@@ -87,6 +88,10 @@ MONO_PATH="$DOTNET_STAGE" "$AOT_CROSS" --aot="$CORE_AOT_ARGS" "$DOTNET_STAGE/Sys
     -c "$WORK/System.Private.CoreLib.s" -o "$WORK/System.Private.CoreLib.o"
 ls -lh "$WORK/System.Private.CoreLib.o"
 
+mkdir -p "$WORK/aot_refs"
+cp "$WORK/fixes-pub/"*.dll "$WORK/aot_refs/"
+cp -f "$DOTNET_STAGE/"*.dll "$WORK/aot_refs/"
+
 EXTRA_AOT_OBJS=()
 EXTRA_AOT_MODS=(
     "TMLMono.GameFixes"
@@ -100,7 +105,7 @@ for mod in "${EXTRA_AOT_MODS[@]}"; do
     EXTRA_ARGS+=",ntrampolines=2048,nrgctx-trampolines=2048,nimt-trampolines=512"
     EXTRA_ARGS+=",ngsharedvt-trampolines=2048,nftnptr-arg-trampolines=1024,nunbox-arbitrary-trampolines=512"
     EXTRA_ARGS+=",outfile=$WORK/${mod}.s"
-    MONO_PATH="$DOTNET_STAGE" "$AOT_CROSS" --aot="$EXTRA_ARGS" "$DOTNET_STAGE/${mod}.dll"
+    MONO_PATH="$WORK/aot_refs" "$AOT_CROSS" --aot="$EXTRA_ARGS" "$DOTNET_STAGE/${mod}.dll"
     "$CLANG" -isysroot "$SDK" -arch arm64 -miphoneos-version-min="$MIN_IOS" -O2 \
         -c "$WORK/${mod}.s" -o "$WORK/${mod}.o"
     ls -lh "$WORK/${mod}.o"
